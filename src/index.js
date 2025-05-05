@@ -37,6 +37,7 @@ const rtMaterial = new THREE.ShaderMaterial({
     uvAttribute: { value: new FloatVertexAttributeTexture() },
     idAttribute: { value: new UIntVertexAttributeTexture() },
     map: { value: null },
+    materials: { value: [] },
     viewMatrixInverse: { value: camera.matrixWorld },
     projectionMatrixInverse: { value: camera.projectionMatrixInverse },
   },
@@ -61,6 +62,12 @@ const rtMaterial = new THREE.ShaderMaterial({
     ${BVHShaderGLSL.common_functions}
     ${BVHShaderGLSL.bvh_struct_definitions}
     ${BVHShaderGLSL.bvh_ray_functions}
+
+    struct Material {
+      float map;
+      float alphaTest;
+    };
+    uniform Material[DEPTH] materials;
 
     uniform mat4 viewMatrixInverse;
     uniform sampler2D normalAttribute;
@@ -95,17 +102,27 @@ const rtMaterial = new THREE.ShaderMaterial({
 
       bool hit = bvhIntersectFirstHit(bvh, rayOrigin, rayDirection, faceIndices, faceNormal, barycoord, side, dist);
       if (hit) {
-        vec3 normal = textureSampleBarycoord(normalAttribute, barycoord, faceIndices.xyz).xyz;
-        vec2 uv = textureSampleBarycoord(uvAttribute, barycoord, faceIndices.xyz).xy;
         uint id = uTexelFetch1D(idAttribute, faceIndices.x).r;
+        Material material = materials[id];
 
-        float z = (float(id) + 0.5) / float(DEPTH);
-        vec4 diffuse = texture(map, vec3(uv, z));
+        vec4 color = vec4(0);
 
-        uint seed = lowbias32(id);
-        vec3 color = vec3(seed & 255u, (seed >> 8u) & 255u, (seed >> 16u) & 255u) / 255.0;
+        if (material.map != -1.0) {
+          vec2 uv = textureSampleBarycoord(uvAttribute, barycoord, faceIndices.xyz).xy;
+          float z = (float(material.map) + 0.5) / float(DEPTH);
 
-        gl_FragColor = vec4(diffuse.rgb, 1);
+          vec4 diffuse = texture(map, vec3(uv, z));
+          if (diffuse.a < material.alphaTest) discard;
+
+          color = diffuse;
+        }
+
+        vec3 normal = textureSampleBarycoord(normalAttribute, barycoord, faceIndices.xyz).xyz;
+
+        // uint seed = lowbias32(id);
+        // color = vec4(vec3(seed & 255u, (seed >> 8u) & 255u, (seed >> 16u) & 255u) / 255.0, 1);
+
+        gl_FragColor = color;
       }
     }
   `,
@@ -156,8 +173,10 @@ texture.needsUpdate = true
 rtMaterial.uniforms.map.value = texture
 rtMaterial.defines.DEPTH = '' + depth
 
-const geometries = []
 let geometryId = 0
+let mapIndex = 0
+
+const geometries = []
 gltf.scene.updateMatrixWorld()
 gltf.scene.traverse((node) => {
   if (node.geometry) {
@@ -167,8 +186,13 @@ gltf.scene.traverse((node) => {
     geometry.setAttribute('normal', normal)
     geometry.setAttribute('uv', uv)
     geometry.setAttribute('id', new THREE.BufferAttribute(new Uint32Array(position.count), 1))
-    if (node.material?.map) geometry.attributes.id.array.fill(geometryId++)
+    geometry.attributes.id.array.fill(geometryId++)
     geometry.applyMatrix4(node.matrixWorld)
+
+    rtMaterial.uniforms.materials.value.push({
+      map: node.material.map ? mapIndex++ : -1,
+      alphaTest: node.material.alphaTest,
+    })
 
     geometries.push(geometry)
   }
