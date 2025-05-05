@@ -1,36 +1,196 @@
 import * as THREE from 'three'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js'
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import {
+  MeshBVH,
+  MeshBVHUniformStruct,
+  FloatVertexAttributeTexture,
+  UIntVertexAttributeTexture,
+  BVHShaderGLSL,
+  SAH,
+} from 'three-mesh-bvh'
 
 const renderer = new THREE.WebGLRenderer()
-renderer.setSize(innerWidth, innerHeight)
-renderer.setPixelRatio(devicePixelRatio)
 document.body.appendChild(renderer.domElement)
 
-const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight)
-camera.position.z = 5
+const camera = new THREE.PerspectiveCamera(75)
+camera.position.set(3, 0.75, 0)
 
-const geometry = new THREE.BufferGeometry()
-geometry.setDrawRange(0, 3)
+const gltfLoader = new GLTFLoader()
+const dracoLoader = new DRACOLoader()
+dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.5/')
+gltfLoader.setDRACOLoader(dracoLoader)
 
-const material = new THREE.ShaderMaterial({
-  uniforms: {},
+const gltf = await gltfLoader.loadAsync('sponza.glb')
+
+const controls = new OrbitControls(camera, renderer.domElement)
+
+const rtMaterial = new THREE.ShaderMaterial({
+  defines: {
+    DEPTH: '0',
+  },
+  uniforms: {
+    bvh: { value: new MeshBVHUniformStruct() },
+    normalAttribute: { value: new FloatVertexAttributeTexture() },
+    uvAttribute: { value: new FloatVertexAttributeTexture() },
+    idAttribute: { value: new UIntVertexAttributeTexture() },
+    map: { value: null },
+    viewMatrixInverse: { value: camera.matrixWorld },
+    projectionMatrixInverse: { value: camera.projectionMatrixInverse },
+  },
   vertexShader: /* glsl */ `
+    uniform mat4 viewMatrixInverse;
+    uniform mat4 projectionMatrixInverse;
+    out vec3 vPosition;
     out vec2 vUv;
-  
+    out vec4 vClip;
+
     void main() {
+      vPosition = viewMatrixInverse[3].xyz - modelMatrix[3].xyz;
       vUv = vec2(gl_VertexID << 1 & 2, gl_VertexID & 2);
       gl_Position = vec4(vUv * 2.0 - 1.0, 0, 1);
+      vClip = projectionMatrixInverse * gl_Position;
     }
   `,
   fragmentShader: /* glsl */ `
-    in vec2 vUv;
+    precision highp isampler2D;
+    precision highp usampler2D;
+
+    ${BVHShaderGLSL.common_functions}
+    ${BVHShaderGLSL.bvh_struct_definitions}
+    ${BVHShaderGLSL.bvh_ray_functions}
+
+    uniform mat4 viewMatrixInverse;
+    uniform sampler2D normalAttribute;
+    uniform sampler2D uvAttribute;
+    uniform usampler2D idAttribute;
+    uniform sampler3D map;
+    uniform BVH bvh;
+    in vec3 vPosition;
+    in vec4 vClip;
+
+    // https://shadertoy.com/view/WttXWX
+    uint lowbias32(uint x) {
+      x ^= x >> 16;
+      x *= 0x7feb352dU;
+      x ^= x >> 15;
+      x *= 0x846ca68bU;
+      x ^= x >> 16;
+      return x;
+    }
 
     void main() {
-      gl_FragColor = vec4(vUv, 0, 1);
+      vec3 rayOrigin = vPosition;
+      vec3 rayDirection = normalize((viewMatrixInverse * vec4(vClip.xyz / vClip.w, 0)).xyz);
+
+      uvec4 faceIndices = uvec4(0u);
+      vec3 faceNormal = vec3(0, 0, 1);
+      vec3 barycoord = vec3(0);
+      float side = 1.0;
+      float dist = 0.0;
+
+      gl_FragColor = vec4(0, 0, 0, 1);
+
+      bool hit = bvhIntersectFirstHit(bvh, rayOrigin, rayDirection, faceIndices, faceNormal, barycoord, side, dist);
+      if (hit) {
+        vec3 normal = textureSampleBarycoord(normalAttribute, barycoord, faceIndices.xyz).xyz;
+        vec2 uv = textureSampleBarycoord(uvAttribute, barycoord, faceIndices.xyz).xy;
+        uint id = uTexelFetch1D(idAttribute, faceIndices.x).r;
+
+        float z = (float(id) + 0.5) / float(DEPTH);
+        vec4 diffuse = texture(map, vec3(uv, z));
+
+        uint seed = lowbias32(id);
+        vec3 color = vec3(seed & 255u, (seed >> 8u) & 255u, (seed >> 16u) & 255u) / 255.0;
+
+        gl_FragColor = vec4(diffuse.rgb, 1);
+      }
     }
   `,
 })
 
-const scene = new THREE.Mesh(geometry, material)
-scene.frustumCulled = false
+const rtPass = new THREE.Mesh(undefined, rtMaterial)
+rtPass.geometry.setDrawRange(0, 3)
+rtPass.frustumCulled = false
+rtPass.position.y = -1
 
-renderer.render(scene, camera)
+let width = 0
+let height = 0
+let depth = 0
+
+const bitmaps = []
+gltf.scene.traverse((node) => {
+  if (node.geometry) {
+    if (node.material?.map) {
+      const imageBitmap = node.material.map.source.data
+      bitmaps.push(imageBitmap)
+      width = Math.max(width, imageBitmap.width)
+      height = Math.max(height, imageBitmap.height)
+      depth++
+    }
+  }
+})
+
+const layerSize = width * height * 4 // 4 for RGBA
+const data = new Uint8Array(layerSize * depth)
+
+for (let i = 0; i < depth; i++) {
+  const bitmap = bitmaps[i]
+  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
+  const ctx = canvas.getContext('2d')
+  ctx.drawImage(bitmap, 0, 0)
+
+  const imageData = ctx.getImageData(0, 0, bitmap.width, bitmap.height)
+  data.set(imageData.data, i * layerSize)
+}
+
+const texture = new THREE.Data3DTexture(data, width, height, depth)
+texture.format = THREE.RGBAFormat
+texture.type = THREE.UnsignedByteType
+texture.minFilter = THREE.LinearFilter
+texture.magFilter = THREE.LinearFilter
+texture.unpackAlignment = 1
+texture.needsUpdate = true
+rtMaterial.uniforms.map.value = texture
+rtMaterial.defines.DEPTH = '' + depth
+
+const geometries = []
+let geometryId = 0
+gltf.scene.updateMatrixWorld()
+gltf.scene.traverse((node) => {
+  if (node.geometry) {
+    const geometry = new THREE.BufferGeometry()
+    const { position, normal, uv } = node.geometry.clone().toNonIndexed().attributes
+    geometry.setAttribute('position', position)
+    geometry.setAttribute('normal', normal)
+    geometry.setAttribute('uv', uv)
+    geometry.setAttribute('id', new THREE.BufferAttribute(new Uint32Array(position.count), 1))
+    if (node.material?.map) geometry.attributes.id.array.fill(geometryId++)
+    geometry.applyMatrix4(node.matrixWorld)
+
+    geometries.push(geometry)
+  }
+})
+const mergedGeometry = mergeGeometries(geometries)
+
+const bvh = new MeshBVH(mergedGeometry, { maxLeafTris: 1, strategy: SAH })
+rtMaterial.uniforms.bvh.value.updateFrom(bvh)
+rtMaterial.uniforms.normalAttribute.value.updateFrom(mergedGeometry.attributes.normal)
+rtMaterial.uniforms.uvAttribute.value.updateFrom(mergedGeometry.attributes.uv)
+rtMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
+
+onresize = () => {
+  renderer.setSize(innerWidth, innerHeight)
+  renderer.setPixelRatio(devicePixelRatio)
+  camera.aspect = innerWidth / innerHeight
+  camera.updateProjectionMatrix()
+}
+onresize()
+
+gltf.scene.add(new THREE.AmbientLight(undefined, Math.PI))
+
+renderer.setAnimationLoop(() => {
+  renderer.render(rtPass, camera)
+})
