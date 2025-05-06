@@ -88,9 +88,9 @@ const rtMaterial = new THREE.ShaderMaterial({
       return x;
     }
 
-    void main() {
-      vec3 rayOrigin = vPosition;
-      vec3 rayDirection = normalize((viewMatrixInverse * vec4(vClip.xyz / vClip.w, 0)).xyz);
+    // TODO: volumetrics?
+    vec4 traceScene(vec3 rayOrigin, vec3 rayDirection) {
+      vec4 color = vec4(0);
 
       uvec4 faceIndices = uvec4(0u);
       vec3 faceNormal = vec3(0, 0, 1);
@@ -98,32 +98,37 @@ const rtMaterial = new THREE.ShaderMaterial({
       float side = 1.0;
       float dist = 0.0;
 
-      gl_FragColor = vec4(0, 0, 0, 1);
-
       bool hit = bvhIntersectFirstHit(bvh, rayOrigin, rayDirection, faceIndices, faceNormal, barycoord, side, dist);
       if (hit) {
         uint id = uTexelFetch1D(idAttribute, faceIndices.x).r;
         Material material = materials[id];
-
-        vec4 color = vec4(0);
 
         if (material.map != -1.0) {
           vec2 uv = textureSampleBarycoord(uvAttribute, barycoord, faceIndices.xyz).xy;
           float z = (float(material.map) + 0.5) / float(DEPTH);
 
           vec4 diffuse = texture(map, vec3(uv, z));
-          if (diffuse.a < material.alphaTest) discard;
 
-          color = diffuse;
+          // TODO: transparency
+          if (diffuse.a >= material.alphaTest) {
+            color = diffuse;
+          }
         }
 
         vec3 normal = textureSampleBarycoord(normalAttribute, barycoord, faceIndices.xyz).xyz;
 
         // uint seed = lowbias32(id);
         // color = vec4(vec3(seed & 255u, (seed >> 8u) & 255u, (seed >> 16u) & 255u) / 255.0, 1);
-
-        gl_FragColor = color;
       }
+
+      return color;
+    }
+
+    void main() {
+      vec3 rayOrigin = vPosition;
+      vec3 rayDirection = normalize((viewMatrixInverse * vec4(vClip.xyz / vClip.w, 0)).xyz);
+
+      gl_FragColor = traceScene(rayOrigin, rayDirection);
     }
   `,
 })
