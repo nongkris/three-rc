@@ -98,27 +98,39 @@ const rtMaterial = new THREE.ShaderMaterial({
       float side = 1.0;
       float dist = 0.0;
 
-      bool hit = bvhIntersectFirstHit(bvh, rayOrigin, rayDirection, faceIndices, faceNormal, barycoord, side, dist);
-      if (hit) {
-        uint id = uTexelFetch1D(idAttribute, faceIndices.x).r;
-        Material material = materials[id];
+      const float RAY_OFFSET = 1e-4;
+      const int STEPS = 8;
+      for (int i = 0; i < STEPS; i++) {
+        bool hit = bvhIntersectFirstHit(bvh, rayOrigin, rayDirection, faceIndices, faceNormal, barycoord, side, dist);
+        if (hit) {
+          uint id = uTexelFetch1D(idAttribute, faceIndices.x).r;
+          Material material = materials[id];
 
-        if (material.map != -1.0) {
-          vec2 uv = textureSampleBarycoord(uvAttribute, barycoord, faceIndices.xyz).xy;
-          float z = (float(material.map) + 0.5) / float(DEPTH);
+          if (material.map != -1.0) {
+            vec2 uv = textureSampleBarycoord(uvAttribute, barycoord, faceIndices.xyz).xy;
+            float z = (float(material.map) + 0.5) / float(DEPTH);
 
-          vec4 diffuse = texture(map, vec3(uv, z));
+            vec4 diffuse = texture(map, vec3(uv, z));
+            if (diffuse.a < material.alphaTest) {
+              vec3 point = rayOrigin + rayDirection * dist;
+              vec3 absPoint = abs(point);
+              float maxPoint = max(absPoint.x, max(absPoint.y, absPoint.z));
+              vec3 offset = -faceNormal;
+              rayOrigin = point + offset * (maxPoint + 1.0) * RAY_OFFSET;
 
-          // TODO: transparency
-          if (diffuse.a >= material.alphaTest) {
+              continue;
+            }
+
             color = diffuse;
           }
+
+          vec3 normal = textureSampleBarycoord(normalAttribute, barycoord, faceIndices.xyz).xyz;
+
+          // uint seed = lowbias32(id);
+          // color = vec4(vec3(seed & 255u, (seed >> 8u) & 255u, (seed >> 16u) & 255u) / 255.0, 1);
+
+          break;
         }
-
-        vec3 normal = textureSampleBarycoord(normalAttribute, barycoord, faceIndices.xyz).xyz;
-
-        // uint seed = lowbias32(id);
-        // color = vec4(vec3(seed & 255u, (seed >> 8u) & 255u, (seed >> 16u) & 255u) / 255.0, 1);
       }
 
       return color;
@@ -158,13 +170,16 @@ gltf.scene.traverse((node) => {
 const layerSize = width * height * 4 // 4 for RGBA
 const data = new Uint8Array(layerSize * depth)
 
+const canvas = new OffscreenCanvas(width, height)
+const ctx = canvas.getContext('2d', { willReadFrequently: true })
+
 for (let i = 0; i < depth; i++) {
   const bitmap = bitmaps[i]
-  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
-  const ctx = canvas.getContext('2d')
-  ctx.drawImage(bitmap, 0, 0)
 
-  const imageData = ctx.getImageData(0, 0, bitmap.width, bitmap.height)
+  ctx.clearRect(0, 0, width, height)
+  ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height, 0, 0, width, height)
+
+  const imageData = ctx.getImageData(0, 0, width, height)
   data.set(imageData.data, i * layerSize)
 }
 
