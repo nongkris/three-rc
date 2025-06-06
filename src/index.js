@@ -73,7 +73,7 @@ const rtMaterial = new THREE.ShaderMaterial({
     uniform sampler2D normalAttribute;
     uniform sampler2D uvAttribute;
     uniform usampler2D idAttribute;
-    uniform sampler3D map;
+    uniform sampler2DArray map;
     uniform BVH bvh;
     in vec3 vPosition;
     in vec4 vClip;
@@ -108,9 +108,8 @@ const rtMaterial = new THREE.ShaderMaterial({
 
           if (material.map != -1.0) {
             vec2 uv = textureSampleBarycoord(uvAttribute, barycoord, faceIndices.xyz).xy;
-            float z = (float(material.map) + 0.5) / float(DEPTH);
 
-            vec4 diffuse = texture(map, vec3(uv, z));
+            vec4 diffuse = texture(map, vec3(uv, material.map));
             if (diffuse.a < material.alphaTest) {
               vec3 point = rayOrigin + rayDirection * dist;
               vec3 absPoint = abs(point);
@@ -183,11 +182,13 @@ for (let i = 0; i < depth; i++) {
   data.set(imageData.data, i * layerSize)
 }
 
-const texture = new THREE.Data3DTexture(data, width, height, depth)
+const texture = new THREE.DataArrayTexture(data, width, height, depth)
 texture.format = THREE.RGBAFormat
 texture.type = THREE.UnsignedByteType
 texture.minFilter = THREE.LinearFilter
 texture.magFilter = THREE.LinearFilter
+texture.wrapS = THREE.RepeatWrapping
+texture.wrapT = THREE.RepeatWrapping
 texture.unpackAlignment = 1
 texture.needsUpdate = true
 rtMaterial.uniforms.map.value = texture
@@ -200,6 +201,8 @@ const geometries = []
 gltf.scene.updateMatrixWorld()
 gltf.scene.traverse((node) => {
   if (node.geometry) {
+    node.material.metalness = 0
+
     const geometry = new THREE.BufferGeometry()
     const { position, normal, uv } = node.geometry.clone().toNonIndexed().attributes
     geometry.setAttribute('position', position)
@@ -233,6 +236,7 @@ onresize = () => {
 }
 onresize()
 
+gltf.scene.position.y = -1
 gltf.scene.add(new THREE.AmbientLight(undefined, Math.PI))
 
 renderer.setAnimationLoop(() => {
