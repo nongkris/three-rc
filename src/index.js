@@ -12,18 +12,42 @@ import {
   SAH,
 } from 'three-mesh-bvh'
 
-const renderer = new THREE.WebGLRenderer()
-document.body.appendChild(renderer.domElement)
+const renderer = new THREE.WebGLRenderer({ canvas: window.canvas })
 
 const camera = new THREE.PerspectiveCamera(75)
-camera.position.set(3, 0.75, 0)
+camera.position.y = 2
 
 const gltfLoader = new GLTFLoader()
 const dracoLoader = new DRACOLoader()
 dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.5/')
 gltfLoader.setDRACOLoader(dracoLoader)
 
-const gltf = await gltfLoader.loadAsync('sponza.glb')
+// const gltf = await gltfLoader.loadAsync('sponza.glb')
+
+const white = new THREE.Texture(await createImageBitmap(new ImageData(new Uint8ClampedArray([0, 255, 0, 255]), 1, 1)))
+white.needsUpdate = true
+
+const black = new THREE.Texture(await createImageBitmap(new ImageData(new Uint8ClampedArray([5, 5, 5, 255]), 1, 1)))
+black.needsUpdate = true
+
+const gltf = { scene: new THREE.Scene() }
+const cube = new THREE.Mesh(
+  new THREE.BoxGeometry(),
+  new THREE.MeshBasicMaterial({
+    map: white,
+  }),
+)
+gltf.scene.add(cube)
+const plane = new THREE.Mesh(
+  new THREE.PlaneGeometry(),
+  new THREE.MeshBasicMaterial({
+    map: black,
+  }),
+)
+plane.rotation.x = -Math.PI / 2
+plane.scale.setScalar(25)
+plane.position.y = -0.5
+gltf.scene.add(plane)
 
 const controls = new OrbitControls(camera, renderer.domElement)
 
@@ -34,7 +58,7 @@ const rtMaterial = new THREE.ShaderMaterial({
   uniforms: {
     resolution: { value: new THREE.Vector2() },
     probeSpacing: { value: 4 },
-    cascadeIndex: { value: 0 },
+    cascadeLevel: { value: 0 },
     intervalLength: { value: 1.0 },
     depthTexture: { value: null },
     bvh: { value: new MeshBVHUniformStruct() },
@@ -76,7 +100,7 @@ const rtMaterial = new THREE.ShaderMaterial({
 
     uniform vec2 resolution;
     uniform uint probeSpacing;
-    uniform uint cascadeIndex;
+    uniform uint cascadeLevel;
     uniform float intervalLength;
     uniform sampler2D depthTexture;
 
@@ -209,9 +233,9 @@ const rtMaterial = new THREE.ShaderMaterial({
       return vec3(-halfTanFov * (uv * 2.0 - 1.0) * viewZ, viewZ);
     }
 
-    vec4 renderCascade(ivec2 pixel, uint cascadeIndex) {
+    vec4 renderCascade(ivec2 pixel, uint cascadeLevel) {
       // Find the center texel of each probe tile
-      int probe_size = int(exp2(float(cascadeIndex) + 3.0));
+      int probe_size = int(exp2(float(cascadeLevel) + 3.0));
       ivec2 probe_center_pixel_id = ((pixel / probe_size) * probe_size) + (probe_size / 2 - 1);
 
       // Reconstruct world position of the probe and early out if the probe is placed on a background pixel
@@ -228,9 +252,9 @@ const rtMaterial = new THREE.ShaderMaterial({
       vec3 probe_cell_normal = octDecode(probe_cell_uv);
 
       const float FIRST_RADIANCE_CASCADE_INTERVAL = 0.5;
-      float radiance_interval_min = FIRST_RADIANCE_CASCADE_INTERVAL * (exp2(float(cascadeIndex)) - 1.0);
-      float radiance_interval_max = FIRST_RADIANCE_CASCADE_INTERVAL * (exp2(float(cascadeIndex) + 1.0) - 1.0);
-      if (cascadeIndex == 0u) {
+      float radiance_interval_min = FIRST_RADIANCE_CASCADE_INTERVAL * (exp2(float(cascadeLevel)) - 1.0);
+      float radiance_interval_max = FIRST_RADIANCE_CASCADE_INTERVAL * (exp2(float(cascadeLevel) + 1.0) - 1.0);
+      if (cascadeLevel == 0u) {
         radiance_interval_min = 0.001;
       }
 
@@ -238,6 +262,8 @@ const rtMaterial = new THREE.ShaderMaterial({
       Ray ray;
       ray.origin = probe_world_position;
       ray.direction = probe_cell_normal;
+      // ray.origin = vPosition;
+      // ray.direction = normalize((viewMatrixInverse * vec4(vClip.xyz / vClip.w, 0)).xyz);
       ray.minDistance = radiance_interval_min;
       ray.maxDistance = radiance_interval_max;
 
@@ -247,24 +273,9 @@ const rtMaterial = new THREE.ShaderMaterial({
     }
 
     void main() {
-      vec4 radiance = renderCascade(ivec2(gl_FragCoord.xy), cascadeIndex);
+      vec4 radiance = renderCascade(ivec2(gl_FragCoord.xy), cascadeLevel);
 
-      Ray ray;
-      ray.origin = vPosition;
-      ray.direction = normalize((viewMatrixInverse * vec4(vClip.xyz / vClip.w, 0)).xyz);
-      ray.minDistance = 1e-7;
-      ray.maxDistance = float(${camera.far});
-
-      Hit hit = traceScene(ray);
-
-      vec4 albedo = hit.color;
-      vec3 upVector = vec3(0.0, 1.0, 0.0);
-      float normalFactor = max(0.0, dot(hit.normal, upVector) * 0.5 + 0.5);
-
-      vec3 normalModulatedRadiance = radiance.rgb * normalFactor;
-      vec3 finalColor = albedo.rgb * normalModulatedRadiance;
-
-      gl_FragColor = vec4(finalColor, 1.0);
+      gl_FragColor = radiance;
     }
   `,
 })
@@ -375,6 +386,10 @@ renderer.setAnimationLoop(() => {
 
   renderer.setRenderTarget(null)
   rtMaterial.uniforms.depthTexture.value = renderTarget.depthTexture
-  rtMaterial.uniforms.cascadeIndex.value = 0
+  rtMaterial.uniforms.cascadeLevel.value = parseInt(cascadeLevel.value)
+  rtMaterial.uniforms.intervalLength.value = parseInt(intervalLength.value)
   renderer.render(rtPass, camera)
+
+  cascadeLevelValue.textContent = cascadeLevel.value
+  intervalLengthValue.textContent = intervalLength.value
 })
