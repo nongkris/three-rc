@@ -15,14 +15,14 @@ import {
 const renderer = new THREE.WebGLRenderer({ canvas: window.canvas })
 
 const camera = new THREE.PerspectiveCamera(75)
-camera.position.y = 2
+camera.position.set(3, 0.75, 0)
 
 const gltfLoader = new GLTFLoader()
 const dracoLoader = new DRACOLoader()
 dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.5/')
 gltfLoader.setDRACOLoader(dracoLoader)
 
-// const gltf = await gltfLoader.loadAsync('sponza.glb')
+const gltf = await gltfLoader.loadAsync('sponza.glb')
 
 const white = new THREE.Texture(await createImageBitmap(new ImageData(new Uint8ClampedArray([0, 255, 0, 255]), 1, 1)))
 white.needsUpdate = true
@@ -30,24 +30,24 @@ white.needsUpdate = true
 const black = new THREE.Texture(await createImageBitmap(new ImageData(new Uint8ClampedArray([5, 5, 5, 255]), 1, 1)))
 black.needsUpdate = true
 
-const gltf = { scene: new THREE.Scene() }
-const cube = new THREE.Mesh(
-  new THREE.BoxGeometry(),
-  new THREE.MeshBasicMaterial({
-    map: white,
-  }),
-)
-gltf.scene.add(cube)
-const plane = new THREE.Mesh(
-  new THREE.PlaneGeometry(),
-  new THREE.MeshBasicMaterial({
-    map: black,
-  }),
-)
-plane.rotation.x = -Math.PI / 2
-plane.scale.setScalar(25)
-plane.position.y = -0.5
-gltf.scene.add(plane)
+// const gltf = { scene: new THREE.Scene() }
+// const cube = new THREE.Mesh(
+//   new THREE.BoxGeometry(),
+//   new THREE.MeshBasicMaterial({
+//     map: white,
+//   }),
+// )
+// gltf.scene.add(cube)
+// const plane = new THREE.Mesh(
+//   new THREE.PlaneGeometry(),
+//   new THREE.MeshBasicMaterial({
+//     map: black,
+//   }),
+// )
+// plane.rotation.x = -Math.PI / 2
+// plane.scale.setScalar(25)
+// plane.position.y = -0.5
+// gltf.scene.add(plane)
 
 const controls = new OrbitControls(camera, renderer.domElement)
 
@@ -57,9 +57,10 @@ const rtMaterial = new THREE.ShaderMaterial({
   },
   uniforms: {
     resolution: { value: new THREE.Vector2() },
-    probeSpacing: { value: 4 },
     cascadeLevel: { value: 0 },
-    intervalLength: { value: 1.0 },
+    baseProbeSize: { value: 1 },
+    baseIntervalLength: { value: 0.5 },
+    cascadeTexture: { value: null },
     depthTexture: { value: null },
     bvh: { value: new MeshBVHUniformStruct() },
     normalAttribute: { value: new FloatVertexAttributeTexture() },
@@ -99,9 +100,10 @@ const rtMaterial = new THREE.ShaderMaterial({
     uniform Material[DEPTH] materials;
 
     uniform vec2 resolution;
-    uniform uint probeSpacing;
-    uniform uint cascadeLevel;
-    uniform float intervalLength;
+    uniform int cascadeLevel;
+    uniform int baseProbeSize;
+    uniform float baseIntervalLength;
+    uniform sampler2D cascadeTexture;
     uniform sampler2D depthTexture;
 
     uniform mat4 projectionMatrix;
@@ -233,35 +235,61 @@ const rtMaterial = new THREE.ShaderMaterial({
       return vec3(-halfTanFov * (uv * 2.0 - 1.0) * viewZ, viewZ);
     }
 
-    vec4 renderCascade(ivec2 pixel, uint cascadeLevel) {
-      // Find the center texel of each probe tile
-      int probe_size = int(exp2(float(cascadeLevel) + 3.0));
-      ivec2 probe_center_pixel_id = ((pixel / probe_size) * probe_size) + (probe_size / 2 - 1);
+    const float PI = acos(-1.0);
+    const float TAU = PI * 2.0;
+
+    float getIntervalScale(int cascadeIndex) {
+      if (cascadeIndex <= 0) return 0.0;
+      return float(1 << (2 * cascadeIndex));
+    }
+
+    vec2 getIntervalRange(int cascadeIndex, float baseIntervalLength) {
+      return baseIntervalLength * vec2(getIntervalScale(cascadeIndex), getIntervalScale(cascadeIndex + 1));
+    }
+
+    vec4 mergeIntervals(vec4 near, vec4 far) {
+      vec3 radiance = near.rgb + (far.rgb * near.a);
+      return vec4(radiance, near.a * far.a);
+    }
+
+    vec4 renderCascade(ivec2 pixel, int cascadeLevel) {
+      // Probe parameters for cascade N
+      int probeSize = baseProbeSize << cascadeLevel;
+      vec2 probeCenter = floor(gl_FragCoord.xy / float(probeSize)) + 0.5;
+      vec2 probePosition = probeCenter * float(probeSize);
+      vec2 probeUV = (vec2(probePosition) + 0.5) / resolution;
 
       // Reconstruct world position of the probe and early out if the probe is placed on a background pixel
-      float probe_depth = texelFetch(depthTexture, probe_center_pixel_id, 0).r;
+      float probe_depth = texture(depthTexture, probeUV).r;
       if (probe_depth == 0.0) {
         return vec4(0.0, 0.0, 0.0, 1.0);
       }
-      vec2 probe_center_uv = (vec2(probe_center_pixel_id) + 0.5) / resolution;
-      vec3 probe_world_position = reconstructWorldPositionFromLinearDepth(probe_center_uv, linearizeDepth(probe_depth));
+      vec3 probe_world_position = reconstructWorldPositionFromLinearDepth(probeUV, linearizeDepth(probe_depth));
 
-      // Calculate world-space normal of the assigned probe texel
-      vec2 probe_cell_center = vec2(pixel % probe_size);
-      vec2 probe_cell_uv = probe_cell_center / float(probe_size);
-      vec3 probe_cell_normal = octDecode(probe_cell_uv);
+      ivec2 dirCoord = ivec2(gl_FragCoord.xy) % probeSize;
+      int dirIndex = dirCoord.x + dirCoord.y * probeSize;
+      int dirCount = probeSize * probeSize;
 
-      const float FIRST_RADIANCE_CASCADE_INTERVAL = 0.5;
-      float radiance_interval_min = FIRST_RADIANCE_CASCADE_INTERVAL * (exp2(float(cascadeLevel)) - 1.0);
-      float radiance_interval_max = FIRST_RADIANCE_CASCADE_INTERVAL * (exp2(float(cascadeLevel) + 1.0) - 1.0);
-      if (cascadeLevel == 0u) {
-        radiance_interval_min = 0.001;
-      }
+      int a0 = dirIndex / dirCount;
+      int a1 = dirIndex % dirCount;
 
-      // Trace radiance interval
+      float angle0 = TAU * (float(a0) + 0.5) / float(dirCount);
+      float angle1 = TAU * (float(a1) + 0.5) / float(dirCount);
+
+      vec3 dir = vec3(
+        sin(angle0) * cos(angle1),
+        sin(angle0) * sin(angle1),
+        cos(angle0)
+      );
+
+      vec2 intervalRange = getIntervalRange(cascadeLevel, baseIntervalLength);
+
+      float radiance_interval_min = intervalRange.x;
+      float radiance_interval_max = intervalRange.y;
+
       Ray ray;
       ray.origin = probe_world_position;
-      ray.direction = probe_cell_normal;
+      ray.direction = dir;
       // ray.origin = vPosition;
       // ray.direction = normalize((viewMatrixInverse * vec4(vClip.xyz / vClip.w, 0)).xyz);
       ray.minDistance = radiance_interval_min;
@@ -274,6 +302,8 @@ const rtMaterial = new THREE.ShaderMaterial({
 
     void main() {
       vec4 radiance = renderCascade(ivec2(gl_FragCoord.xy), cascadeLevel);
+
+      // TODO: merging
 
       gl_FragColor = radiance;
     }
@@ -367,29 +397,73 @@ rtMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
 const renderTarget = new THREE.WebGLRenderTarget()
 renderTarget.depthTexture = new THREE.DepthTexture(0, 0)
 
+let NUM_CASCADES = 0
+const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
+
 onresize = () => {
   renderer.setSize(innerWidth, innerHeight)
-  renderer.setPixelRatio(devicePixelRatio)
+  renderer.setPixelRatio(1)
   renderer.getDrawingBufferSize(rtMaterial.uniforms.resolution.value)
   renderTarget.setSize(...rtMaterial.uniforms.resolution.value)
   camera.aspect = innerWidth / innerHeight
   camera.updateProjectionMatrix()
+
+  NUM_CASCADES = 8
+  for (const cascadeTarget of cascadeTargets) {
+    cascadeTarget.setSize(...rtMaterial.uniforms.resolution.value)
+  }
 }
 onresize()
 
 gltf.scene.position.y = -1
 gltf.scene.add(new THREE.AmbientLight(undefined, Math.PI))
 
+const blitMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    tMap: { value: null },
+  },
+  vertexShader: /* glsl */ `
+    out vec2 vUv;
+
+    void main() {
+      vUv = vec2(gl_VertexID << 1 & 2, gl_VertexID & 2);
+      gl_Position = vec4(vUv * 2.0 - 1.0, 0, 1);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tMap;
+    in vec2 vUv;
+
+    void main() {
+      gl_FragColor = texture(tMap, vUv);
+    }
+  `,
+})
+const blitPass = new THREE.Mesh(undefined, blitMaterial)
+blitPass.geometry.setDrawRange(0, 3)
+blitPass.frustumCulled = false
+
 renderer.setAnimationLoop(() => {
   renderer.setRenderTarget(renderTarget)
   renderer.render(gltf.scene, camera)
 
-  renderer.setRenderTarget(null)
   rtMaterial.uniforms.depthTexture.value = renderTarget.depthTexture
-  rtMaterial.uniforms.cascadeLevel.value = parseInt(cascadeLevel.value)
-  rtMaterial.uniforms.intervalLength.value = parseInt(intervalLength.value)
-  renderer.render(rtPass, camera)
+  rtMaterial.uniforms.baseIntervalLength.value = parseInt(intervalLength.value)
+  rtMaterial.uniforms.baseProbeSize.value = parseInt(probeSize.value)
 
   cascadeLevelValue.textContent = cascadeLevel.value
   intervalLengthValue.textContent = intervalLength.value
+  probeSizeValue.textContent = probeSize.value
+
+  for (let i = NUM_CASCADES - 1; i >= 0; i--) {
+    const [read, write] = cascadeTargets.reverse()
+    renderer.setRenderTarget(write)
+    rtMaterial.uniforms.cascadeLevel.value = i
+    rtMaterial.uniforms.cascadeTexture.value = read.texture
+    renderer.render(rtPass, camera)
+  }
+
+  renderer.setRenderTarget(null)
+  blitMaterial.uniforms.tMap.value = cascadeTargets[1].texture
+  renderer.render(blitPass, camera)
 })

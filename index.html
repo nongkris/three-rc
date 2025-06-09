@@ -28,6 +28,13 @@
   <body>
     <canvas id="canvas"></canvas>
     <div id="controls">
+      <label for="probeSize"
+        >Probe Size:
+        <input id="probeSize" type="range" min="0" max="20" value="4" />
+        <span id="probeSizeValue">1</span>
+      </label>
+      <br />
+
       <label for="intervalLength"
         >Interval Length:
         <input id="intervalLength" type="range" min="1" max="1000" value="1" />
@@ -37,7 +44,7 @@
 
       <label for="cascadeLevel"
         >Cascade Level:
-        <input id="cascadeLevel" type="range" min="0" max="8" value="2" />
+        <input id="cascadeLevel" type="range" min="0" max="8" value="0" />
         <span id="cascadeLevelValue">0</span>
       </label>
     </div>
