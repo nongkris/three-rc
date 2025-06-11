@@ -12,10 +12,14 @@ import {
   SAH,
 } from 'three-mesh-bvh'
 
-const renderer = new THREE.WebGLRenderer({ canvas: window.canvas })
+const renderer = new THREE.WebGLRenderer()
+document.body.appendChild(renderer.domElement)
+
+THREE.Texture.DEFAULT_ANISOTROPY = renderer.capabilities.getMaxAnisotropy()
 
 const camera = new THREE.PerspectiveCamera(75)
 camera.position.set(3, 0.75, 0)
+// camera.position.y = 2
 
 const gltfLoader = new GLTFLoader()
 const dracoLoader = new DRACOLoader()
@@ -51,15 +55,17 @@ black.needsUpdate = true
 
 const controls = new OrbitControls(camera, renderer.domElement)
 
+const resolution = new THREE.Vector2()
+
 const rtMaterial = new THREE.ShaderMaterial({
   defines: {
     DEPTH: '0',
   },
   uniforms: {
-    resolution: { value: new THREE.Vector2() },
+    resolution: { value: resolution },
+    probeSpacing: { value: 4 },
     cascadeLevel: { value: 0 },
-    baseProbeSize: { value: 1 },
-    baseIntervalLength: { value: 0.5 },
+    intervalLength: { value: 1.0 },
     cascadeTexture: { value: null },
     depthTexture: { value: null },
     bvh: { value: new MeshBVHUniformStruct() },
@@ -100,9 +106,9 @@ const rtMaterial = new THREE.ShaderMaterial({
     uniform Material[DEPTH] materials;
 
     uniform vec2 resolution;
+    uniform int probeSpacing;
     uniform int cascadeLevel;
-    uniform int baseProbeSize;
-    uniform float baseIntervalLength;
+    uniform float intervalLength;
     uniform sampler2D cascadeTexture;
     uniform sampler2D depthTexture;
 
@@ -235,75 +241,265 @@ const rtMaterial = new THREE.ShaderMaterial({
       return vec3(-halfTanFov * (uv * 2.0 - 1.0) * viewZ, viewZ);
     }
 
-    const float PI = acos(-1.0);
-    const float TAU = PI * 2.0;
+    // https://www.shadertoy.com/view/4XXSWS
+    // Project a point onto a line and return the parametric distance
+    #define saturate(a) clamp(a, 0.0, 1.0)
+    float projectLinePerpendicular(vec3 lineStart, vec3 lineEnd, vec3 point) {
+      vec3 line = lineEnd - lineStart;
+      float lineLength2 = dot(line, line);
 
-    float getIntervalScale(int cascadeIndex) {
-      if (cascadeIndex <= 0) return 0.0;
-      return float(1 << (2 * cascadeIndex));
+      return saturate(dot(point - lineStart, line) / lineLength2);
     }
 
-    vec2 getIntervalRange(int cascadeIndex, float baseIntervalLength) {
-      return baseIntervalLength * vec2(getIntervalScale(cascadeIndex), getIntervalScale(cascadeIndex + 1));
+    // Calculate 3D-aware bilinear ratios using iterative approach
+    vec2 getBilinear3dRatioIter(vec3 srcPoints[4], vec3 dstPoint, vec2 initRatio, int iterCount) {
+      vec2 ratio = initRatio;
+
+      for (int i = 0; i < iterCount; i++) {
+        // Interpolate along Y and find X ratio
+        vec3 mixedY1 = mix(srcPoints[0], srcPoints[2], ratio.y);
+        vec3 mixedY2 = mix(srcPoints[1], srcPoints[3], ratio.y);
+        ratio.x = projectLinePerpendicular(mixedY1, mixedY2, dstPoint);
+
+        // Interpolate along X and find Y ratio
+        vec3 mixedX1 = mix(srcPoints[0], srcPoints[1], ratio.x);
+        vec3 mixedX2 = mix(srcPoints[2], srcPoints[3], ratio.x);
+        ratio.y = projectLinePerpendicular(mixedX1, mixedX2, dstPoint);
+      }
+
+      return ratio;
     }
 
-    vec4 mergeIntervals(vec4 near, vec4 far) {
-      vec3 radiance = near.rgb + (far.rgb * near.a);
-      return vec4(radiance, near.a * far.a);
+    vec4 mergeUpperCascade(
+      vec2 probeUV,
+      vec3 rayDir,
+      float currentDepth,
+      vec3 currentWorldPos
+    ) {
+
+      // Calculate upper cascade parameters
+      int upperCascadeLevel  = cascadeLevel + 1;
+      int upperTileSize    = 4 * (1 << upperCascadeLevel);
+      int upperGridSizeX   = (int(resolution.x) + upperTileSize - 1) / upperTileSize;
+      int upperGridSizeY   = (int(resolution.y) + upperTileSize - 1) / upperTileSize;
+      int upperRaysPerDim  = 1 << (upperCascadeLevel + 2);
+
+      // Bilinear probe interpolation setup
+      vec2 upperGridCoord   = probeUV * vec2(upperGridSizeX, upperGridSizeY) - 0.5f;
+      ivec2 upperProbeBase   = ivec2(floor(upperGridCoord));
+      vec2 upperFrac    = fract(upperGridCoord);
+
+      ivec2 probeOffsets[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+      // Direction from current cascade
+      vec2 octDir = octEncode(rayDir);
+
+      // Convert to upper cascade direction grid coordinates
+      vec2 dirGridCoord = vec2(octDir.x * float(upperRaysPerDim), octDir.y * float(upperRaysPerDim));
+      ivec2 dirBase = ivec2(floor(dirGridCoord));
+      vec2 dirFrac = fract(dirGridCoord);
+
+      vec4 dirBilinearWeights = vec4((1.0f - dirFrac.x)   * (1.0f - dirFrac.y),
+                        dirFrac.x      * (1.0f - dirFrac.y),
+                        (1.0f - dirFrac.x)   * dirFrac.y,
+                        dirFrac.x      * dirFrac.y);
+
+      vec4 upperProbeDepths;
+      ivec2 probeCoord[4];
+      vec2 probeUVCenter[4];
+      vec3 probeWorldPos[4];
+
+      // Gather probe data
+      for (int i = 0; i < 4; i++) {
+        // Clamp to handle edge cases
+        probeCoord[i] = clamp(upperProbeBase + probeOffsets[i], ivec2(0), ivec2(upperGridSizeX - 1, upperGridSizeY - 1));
+        probeUVCenter[i] = (vec2(probeCoord[i]) + 0.5f) / vec2(upperGridSizeX, upperGridSizeY);
+        upperProbeDepths[i] = linearizeDepth(texture(depthTexture, probeUVCenter[i]).r);
+
+        vec2 probeNDC = probeUVCenter[i] * 2.0f - 1.0f;
+        probeNDC.y = -probeNDC.y;
+        probeWorldPos[i] = reconstructWorldPositionFromLinearDepth(probeNDC, upperProbeDepths[i]);
+      }
+
+      vec2 ratio3d = getBilinear3dRatioIter(probeWorldPos, currentWorldPos, upperFrac, 2);
+      vec4 bilinearWeights = vec4((1.0f - ratio3d.x)   * (1.0f - ratio3d.y),
+                      ratio3d.x       * (1.0f - ratio3d.y),
+                      (1.0f - ratio3d.x)   * ratio3d.y,
+                      ratio3d.x       * ratio3d.y);
+
+      // Bilinear interpolation offsets for direction sampling
+      ivec2 dirOffsets[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+      vec4 accumulatedRadiance = vec4(0.0f);
+      for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
+        float probeWeight = bilinearWeights[probeIdx];
+        if (probeWeight <= 0.0f) continue;
+
+        vec4 probeRadiance = vec4(0.0f);
+        vec2 probeUVCenterLocal = probeUVCenter[probeIdx];
+
+        for (int dirIdx = 0; dirIdx < 4; dirIdx++) {
+          int dirX = dirBase.x + dirOffsets[dirIdx].x;
+          int dirY = dirBase.y + dirOffsets[dirIdx].y;
+
+          // rayDir already had the offset so it's not needed here
+          vec2 dirUV = vec2(float(dirX) / float(upperRaysPerDim),
+                      float(dirY) / float(upperRaysPerDim));
+
+          vec2 dirOffset = (dirUV - 0.5f) / vec2(upperGridSizeX, upperGridSizeY);
+          vec2 sampleUV = probeUVCenterLocal + dirOffset;
+
+          vec4 smpl = texture(cascadeTexture, sampleUV);
+          probeRadiance += smpl * dirBilinearWeights[dirIdx];
+        }
+
+        accumulatedRadiance += probeRadiance * probeWeight;
+      }
+
+      return accumulatedRadiance;
     }
 
     vec4 renderCascade(ivec2 pixel, int cascadeLevel) {
-      // Probe parameters for cascade N
-      int probeSize = baseProbeSize << cascadeLevel;
-      vec2 probeCenter = floor(gl_FragCoord.xy / float(probeSize)) + 0.5;
-      vec2 probePosition = probeCenter * float(probeSize);
-      vec2 probeUV = (vec2(probePosition) + 0.5) / resolution;
+      // Compute probe grid
+      int tileSize = probeSpacing * (1 << cascadeLevel);
+      int probeGridSizeX = (int(resolution.x) + tileSize - 1) / tileSize;
+      int probeGridSizeY = (int(resolution.y) + tileSize - 1) / tileSize;
 
-      // Reconstruct world position of the probe and early out if the probe is placed on a background pixel
-      float probe_depth = texture(depthTexture, probeUV).r;
-      if (probe_depth == 0.0) {
-        return vec4(0.0, 0.0, 0.0, 1.0);
+      int raysPerDim =  (1 << (cascadeLevel + 2)); // 4, 8, 16, ...
+      int numRays = (raysPerDim * raysPerDim); // 16, 64, 256, ...
+      int totalProbes = probeGridSizeX * probeGridSizeY;
+      int totalThreads = totalProbes * numRays;
+
+      int tid;
+
+      {
+          int probeX = pixel.x / tileSize;
+          int probeY = pixel.y / tileSize;
+          int probeIndex = probeY * probeGridSizeX + probeX;
+
+          int localX = pixel.x % tileSize;
+          int localY = pixel.y % tileSize;
+
+          // Compute rayX and rayY from local pixel position in tile
+          int rayX = int(float(localX) / float(tileSize) * float(raysPerDim));
+          int rayY = int(float(localY) / float(tileSize) * float(raysPerDim));
+          int rayIndex = rayY * raysPerDim + rayX;
+
+          tid = probeIndex * numRays + rayIndex;
       }
-      vec3 probe_world_position = reconstructWorldPositionFromLinearDepth(probeUV, linearizeDepth(probe_depth));
 
-      ivec2 dirCoord = ivec2(gl_FragCoord.xy) % probeSize;
-      int dirIndex = dirCoord.x + dirCoord.y * probeSize;
-      int dirCount = probeSize * probeSize;
+      // Ray index in a 1D array inside the octahedron
+      int rayIndex = tid % numRays;
+      // Probe index in a 1D array
+      int probeIndex = tid / numRays;
+      // Probe indeces in a 2D grid
+      int probeIndexX = probeIndex % probeGridSizeX;
+      int probeIndexY = probeIndex / probeGridSizeX;
 
-      int a0 = dirIndex / dirCount;
-      int a1 = dirIndex % dirCount;
+      // Map probe to screen UV center
+      vec2 probeUV = (vec2(probeIndexX, probeIndexY) + 0.5f) / vec2(probeGridSizeX, probeGridSizeY);
+      vec2 probeNDC = probeUV * 2.0f - 1.0f;
+      probeNDC.y = -probeNDC.y; // Flip Y axis for Metal API
+      float probeDepth = linearizeDepth(texture(depthTexture, probeUV).r);
+      vec3 worldPos = reconstructWorldPositionFromLinearDepth(probeNDC, probeDepth);
 
-      float angle0 = TAU * (float(a0) + 0.5) / float(dirCount);
-      float angle1 = TAU * (float(a1) + 0.5) / float(dirCount);
+      // In debug, write the probe position only once
+      // if (rayIndex == 0) {
+      //     probeData[probeIndex].position = vec4(worldPos, 0.0f);
+      // }
 
-      vec3 dir = vec3(
-        sin(angle0) * cos(angle1),
-        sin(angle0) * sin(angle1),
-        cos(angle0)
+      // Ray index in a 2D grid inside the octahedron
+      int rayX = rayIndex % raysPerDim;
+      int rayY = rayIndex / raysPerDim;
+
+      // Map ray to screen UV center
+      vec2 rayUV = vec2(
+          (float(rayX)+0.5f) / float(raysPerDim),
+          (float(rayY)+0.5f) / float(raysPerDim)
       );
 
-      vec2 intervalRange = getIntervalRange(cascadeLevel, baseIntervalLength);
+      vec3 rayDir = octDecode(rayUV);
 
-      float radiance_interval_min = intervalRange.x;
-      float radiance_interval_max = intervalRange.y;
+      // Minus -0.5 to give an offset relative to the probe center
+      vec2 tileUV = vec2(
+          probeUV.x + (rayUV.x - 0.5f) * (float(tileSize) / resolution.x),
+          probeUV.y + (rayUV.y - 0.5f) * (float(tileSize) / resolution.y)
+      );
 
+      const float baseCascadeRange = 0.016f; // Magic number with try and error
+      const float cascadeRangeMultiplier = 4.0f; // The branching factor
+      float cascadeStartRange = (cascadeLevel == 0) ? 0.0f : (baseCascadeRange * pow(cascadeRangeMultiplier, float(cascadeLevel - 1)));
+      float cascadeEndRange = baseCascadeRange * pow(cascadeRangeMultiplier, float(cascadeLevel));
+      float intervalStart = cascadeStartRange * intervalLength;
+      float intervalEnd = cascadeEndRange * intervalLength;
+
+      // Trace radiance interval
       Ray ray;
-      ray.origin = probe_world_position;
-      ray.direction = dir;
+      ray.origin = worldPos;
+      ray.direction = rayDir;
       // ray.origin = vPosition;
       // ray.direction = normalize((viewMatrixInverse * vec4(vClip.xyz / vClip.w, 0)).xyz);
-      ray.minDistance = radiance_interval_min;
-      ray.maxDistance = radiance_interval_max;
+      ray.minDistance = intervalStart;
+      ray.maxDistance = intervalEnd;
 
       Hit hit = traceScene(ray);
 
-      return hit.color;
+      bool isHit = length(hit.color) > 0.01;
+
+      // Direct radiance from current cascade
+      // bool sampleSunOrSky = cascadeData.enableSky || cascadeData.enableSun;
+      vec4 radiance = vec4(0.0);
+      float occlusion;
+
+      const int maxCascade = 7;
+
+      // rayData[rayDataIndex].color = vec4(1.0, 0.0, 0.0, 1.0);
+      if (isHit) {
+          // unsigned int primitiveIndex = result.primitive_id;
+          // const device TriangleResources::TriangleData& triangle = resources[primitiveIndex];
+          // If -1.0 it is emissive
+          // radiance = (triangle.colors[0].a == -1.0f) ? vec4(triangle.colors[0].rgb, 1.0) : vec4(0.0, 0.0, 0.0, 1.0);
+          radiance = hit.color;
+          occlusion = 0.0;
+
+          // if (triangle.colors[0].a == -1.0f)
+          //     rayData[rayDataIndex].color = vec4(1.0, 0.0, 0.0, 1.0);
+          // else
+          //     rayData[rayDataIndex].color = vec4(0.0, 0.0, 1.0, 1.0);
+      } else {
+          occlusion = 1.0f;
+          // No intersection - Apply sky for higher cascades
+          // if ((cascadeLevel == cascadeData.maxCascade) && sampleSunOrSky) {
+          //     radiance = skyAndSun(rayDir, frameData, cascadeData);
+          // } else {
+          radiance = vec4(0.0, 0.0, 0.0, 1.0);
+          // }
+      }
+
+      // Merge with upper cascade
+      vec4 upperRadiance = vec4(0.0);
+      if (cascadeLevel < maxCascade) {
+          upperRadiance = mergeUpperCascade(probeUV,
+                                            rayDir,
+                                            probeDepth,
+                                            worldPos);
+
+          if (!isHit) {
+              // rayData[rayDataIndex].color = vec4(0.4, 0.4, 0.4, 1.0);
+              // If no hit in current cascade, use upper cascade
+              radiance = upperRadiance;
+          } else {
+              // There was a hit, blend with upper cascade
+              radiance.rgb += upperRadiance.rgb * occlusion;
+              radiance.a *= upperRadiance.a;
+          }
+      }
+
+      return radiance;
     }
 
     void main() {
       vec4 radiance = renderCascade(ivec2(gl_FragCoord.xy), cascadeLevel);
-
-      // TODO: merging
 
       gl_FragColor = radiance;
     }
@@ -314,6 +510,180 @@ const rtPass = new THREE.Mesh(undefined, rtMaterial)
 rtPass.geometry.setDrawRange(0, 3)
 rtPass.frustumCulled = false
 rtPass.position.y = -1
+
+const gatherMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    radianceTexture: { value: null },
+    albedoTexture: { value: null },
+    depthTexture: { value: null },
+    normalTexture: { value: null },
+    resolution: { value: resolution },
+  },
+  vertexShader: /* glsl */ `
+    out vec2 vUv;
+
+    void main() {
+      vUv = vec2(gl_VertexID << 1 & 2, gl_VertexID & 2);
+      gl_Position = vec4(vUv * 2.0 - 1.0, 0, 1);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform mat4 projectionMatrix;
+    uniform sampler2D radianceTexture;
+    uniform sampler2D albedoTexture;
+    uniform sampler2D depthTexture;
+    uniform sampler2D normalTexture;
+    uniform vec2 resolution;
+    in vec2 vUv;
+
+    // https://twitter.com/SebAaltonen/status/1772577195338113454
+    float linearizeDepth(float depth) {
+      return -projectionMatrix[3][2] / (projectionMatrix[2][2] + (depth * 2.0 - 1.0));
+    }
+
+    // https://jcgt.org/published/0003/02/01/paper.pdf
+    vec2 signNotZero(vec2 v) {
+      return vec2((v.x >= 0.0) ? +1.0 : -1.0, (v.y >= 0.0) ? +1.0 : -1.0);
+    }
+    vec2 octEncode(vec3 n) {
+      vec2 p = n.xy * (1.0 / (abs(n.x) + abs(n.y) + abs(n.z)));
+      p = (n.z <= 0.0) ? ((1.0 - abs(p.yx)) * signNotZero(p)) : p;
+      return p * 0.5 + 0.5; // -1,1 to 0,1
+    }
+    vec3 octDecode(vec2 f) {
+      f = f * 2.0 - 1.0; // 0,1 to -1,1
+      vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+      if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * signNotZero(n.xy);
+      return normalize(n);
+    }
+
+    void main() {
+      // Sample G-Buffer textures
+      vec3 albedo = texture(albedoTexture, vUv).rgb;
+      vec3 normal = normalize(texture(normalTexture, vUv).rgb);
+
+      float currentDepth = linearizeDepth(texture(depthTexture, vUv).r);
+
+      // If pixel is empty draw the sky
+      if (length(albedo.rgb) == 0.0) {
+          gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+          return;
+      }
+
+      // bool isEmissive = (normalRaw.a == -1);
+      bool isEmissive = false;
+      bool doBilinear = true;
+
+      // Render the radiance texture for debugging the cascades
+      if (!doBilinear) {
+          vec4 radiance = texture(radianceTexture, vUv);
+
+          vec3 upVector = vec3(0.0, 1.0, 0.0);
+          float normalFactor = max(0.0, dot(vec3(normal), upVector) * 0.5 + 0.5);
+
+          vec3 normalModulatedRadiance = vec3(radiance.rgb) * normalFactor;
+          vec3 finalColor = albedo * normalModulatedRadiance;
+
+          gl_FragColor = radiance;
+          // #include <colorspace_fragment>
+          // #include <tonemapping_fragment>
+
+          return;
+      }
+
+      // Calculate probe grid coordinates
+      vec2 probeGridSize = vec2(resolution.x * 0.25, resolution.y * 0.25);
+      vec2 probeCoord = vUv * probeGridSize - 0.5f;
+      ivec2 probeBase = ivec2(floor(probeCoord));
+      vec2 probeFrac = fract(probeCoord);
+      probeBase = clamp(probeBase, ivec2(0), ivec2(probeGridSize) - ivec2(2));
+
+      // Default bilinear weights
+      vec4 bilinearWeights = vec4((1.0f - probeFrac.x) * (1.0f - probeFrac.y),
+                                    probeFrac.x * (1.0f - probeFrac.y),
+                                    (1.0f - probeFrac.x) * probeFrac.y,
+                                    probeFrac.x * probeFrac.y);
+
+      ivec2 probeOffsets[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+      vec4 probeDepths;
+      ivec2 probeCoords[4];
+      vec2 probeUVs[4];
+
+      for (int i = 0; i < 4; i++) {
+          probeCoords[i] = clamp(ivec2(probeBase) + probeOffsets[i], ivec2(0.0), ivec2(probeGridSize) - 1);
+          probeCoords[i] = clamp(probeCoords[i], ivec2(0), ivec2(probeGridSize) - 1);
+          probeUVs[i] = (vec2(probeCoords[i]) + 0.5f) / probeGridSize;
+          probeDepths[i] = linearizeDepth(texture(depthTexture, probeUVs[i]).r);
+      }
+
+      // Perform bilateral filtering instead of bilinear 3D, as it is good enough for depth awareness on cascade 0
+      // https://gist.github.com/pixelmager/a4364ea18305ed5ca707d89ddc5f8743
+      float mind = min(min(probeDepths.x, probeDepths.y), min(probeDepths.z, probeDepths.w));
+      float maxd = max(max(probeDepths.x, probeDepths.y), max(probeDepths.z, probeDepths.w));
+      float diffd = maxd - mind;
+      float avg = dot(probeDepths, vec4(0.25f));
+      bool d_edge = (diffd / avg) > 0.05; // Pretty sharp for cascade 0
+
+      vec4 w = bilinearWeights;
+      if (d_edge) {
+          vec4 dd = abs(probeDepths - vec4(currentDepth));
+          w *= vec4(1.0f) / (dd + vec4(0.0001f));
+      }
+
+      float wsum = w.x + w.y + w.z + w.w;
+      w /= wsum;
+
+      const int probeTileSize = 4; // Cascade 0 octahedrons are always 4 on both dimensions
+      float probeTexelSizeX = 1.0f / (probeGridSize.x * float(probeTileSize));
+      float probeTexelSizeY = 1.0f / (probeGridSize.y * float(probeTileSize));
+
+      vec4 probeRadiance[4];
+
+      for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
+          vec2 probeBaseUV = vec2(probeCoords[probeIdx]) * float(probeTileSize) * vec2(probeTexelSizeX, probeTexelSizeY);
+          vec4 radianceSum = vec4(0.0);
+          float totalWeight = 0.0;
+
+          // For each direction, sample and apply cosine weighting
+          for (int y = 0; y < probeTileSize; y++) {
+              for (int x = 0; x < probeTileSize; x++) {
+                  vec2 dirUV = vec2((float(x) + 0.5f) / float(probeTileSize), (float(y) + 0.5f) / float(probeTileSize));
+                  vec3 direction = octDecode(dirUV);
+                  float cosTheta = max(0.0, dot(vec3(normal), direction));
+                  vec2 sampleUV = probeBaseUV + dirUV * (float(probeTileSize) * vec2(probeTexelSizeX, probeTexelSizeY));
+
+                  if (isEmissive) {
+                      vec3 emissiveContribution = vec3(albedo) * cosTheta;
+                      radianceSum += vec4(emissiveContribution, 1.0) * cosTheta;
+                  } else {
+                      vec4 smpl = texture(radianceTexture, sampleUV);
+                      radianceSum += smpl * cosTheta;
+                  }
+
+                  totalWeight += cosTheta;
+              }
+          }
+
+          probeRadiance[probeIdx] = (totalWeight > 0.0001f) ? (radianceSum / totalWeight) : vec4(0.0);
+      }
+
+      vec4 finalRadiance = probeRadiance[0] * w.x +
+                            probeRadiance[1] * w.y +
+                            probeRadiance[2] * w.z +
+                            probeRadiance[3] * w.w;
+
+      vec3 finalColor = albedo * vec3(finalRadiance.rgb);
+
+      gl_FragColor = vec4(finalColor, 1.0);
+      #include <colorspace_fragment>
+      #include <tonemapping_fragment>
+    }
+  `,
+})
+
+const gatherPass = new THREE.Mesh(undefined, gatherMaterial)
+gatherPass.geometry.setDrawRange(0, 3)
+gatherPass.frustumCulled = false
 
 let width = 0
 let height = 0
@@ -397,73 +767,60 @@ rtMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
 const renderTarget = new THREE.WebGLRenderTarget()
 renderTarget.depthTexture = new THREE.DepthTexture(0, 0)
 
+const normalTarget = new THREE.WebGLRenderTarget()
+
 let NUM_CASCADES = 0
 const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
 
 onresize = () => {
   renderer.setSize(innerWidth, innerHeight)
   renderer.setPixelRatio(1)
-  renderer.getDrawingBufferSize(rtMaterial.uniforms.resolution.value)
-  renderTarget.setSize(...rtMaterial.uniforms.resolution.value)
+  renderer.getDrawingBufferSize(resolution)
+  renderTarget.setSize(...resolution)
+  normalTarget.setSize(...resolution)
   camera.aspect = innerWidth / innerHeight
   camera.updateProjectionMatrix()
 
   NUM_CASCADES = 8
   for (const cascadeTarget of cascadeTargets) {
-    cascadeTarget.setSize(...rtMaterial.uniforms.resolution.value)
+    cascadeTarget.setSize(...resolution)
   }
 }
 onresize()
 
+const scene = new THREE.Scene()
+
 gltf.scene.position.y = -1
 gltf.scene.add(new THREE.AmbientLight(undefined, Math.PI))
+scene.add(gltf.scene)
 
-const blitMaterial = new THREE.ShaderMaterial({
-  uniforms: {
-    tMap: { value: null },
-  },
-  vertexShader: /* glsl */ `
-    out vec2 vUv;
-
-    void main() {
-      vUv = vec2(gl_VertexID << 1 & 2, gl_VertexID & 2);
-      gl_Position = vec4(vUv * 2.0 - 1.0, 0, 1);
-    }
-  `,
-  fragmentShader: /* glsl */ `
-    uniform sampler2D tMap;
-    in vec2 vUv;
-
-    void main() {
-      gl_FragColor = texture(tMap, vUv);
-    }
-  `,
+const normalScene = gltf.scene.clone()
+normalScene.traverse((node) => {
+  if (node.material) {
+    node.material = new THREE.MeshNormalMaterial({ normalMap: node.material.normalMap })
+  }
 })
-const blitPass = new THREE.Mesh(undefined, blitMaterial)
-blitPass.geometry.setDrawRange(0, 3)
-blitPass.frustumCulled = false
 
 renderer.setAnimationLoop(() => {
   renderer.setRenderTarget(renderTarget)
-  renderer.render(gltf.scene, camera)
+  renderer.render(scene, camera)
+  renderer.setRenderTarget(normalTarget)
+  renderer.render(normalScene, camera)
 
   rtMaterial.uniforms.depthTexture.value = renderTarget.depthTexture
-  rtMaterial.uniforms.baseIntervalLength.value = parseInt(intervalLength.value)
-  rtMaterial.uniforms.baseProbeSize.value = parseInt(probeSize.value)
-
-  cascadeLevelValue.textContent = cascadeLevel.value
-  intervalLengthValue.textContent = intervalLength.value
-  probeSizeValue.textContent = probeSize.value
+  gatherMaterial.uniforms.albedoTexture.value = renderTarget.texture
+  gatherMaterial.uniforms.depthTexture.value = renderTarget.depthTexture
 
   for (let i = NUM_CASCADES - 1; i >= 0; i--) {
     const [read, write] = cascadeTargets.reverse()
     renderer.setRenderTarget(write)
-    rtMaterial.uniforms.cascadeLevel.value = i
     rtMaterial.uniforms.cascadeTexture.value = read.texture
+    rtMaterial.uniforms.cascadeLevel.value = i
     renderer.render(rtPass, camera)
   }
 
   renderer.setRenderTarget(null)
-  blitMaterial.uniforms.tMap.value = cascadeTargets[1].texture
-  renderer.render(blitPass, camera)
+  gatherMaterial.uniforms.normalTexture.value = renderTarget.texture
+  gatherMaterial.uniforms.radianceTexture.value = cascadeTargets[1].texture
+  renderer.render(gatherPass, camera)
 })
