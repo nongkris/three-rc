@@ -167,7 +167,7 @@ const rtMaterial = new THREE.ShaderMaterial({
       for (int i = 0; i < STEPS; i++) {
         isHit = bvhIntersectFirstHit(bvh, rayPosition, ray.direction, faceIndices, faceNormal, barycoord, side, dist);
         if (isHit) {
-          if (dist > ray.maxDistance || dist <= ray.minDistance) {
+          if (dist > ray.maxDistance /*|| dist <= ray.minDistance*/) {
             isHit = false;
             break;
           }
@@ -472,7 +472,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
     void main() {
       // Sample G-Buffer textures
       vec3 albedo = texture(albedoTexture, vUv).rgb;
-      vec3 normal = normalize(texture(normalTexture, vUv).rgb);
+      vec3 normal = normalize(texture(normalTexture, vUv).rgb * 2.0 - 1.0);
 
       float currentDepth = linearizeDepth(texture(depthTexture, vUv).r);
 
@@ -562,7 +562,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
               for (int x = 0; x < probeTileSize; x++) {
                   vec2 dirUV = vec2((float(x) + 0.5) / float(probeTileSize), (float(y) + 0.5) / float(probeTileSize));
                   vec3 direction = octDecode(dirUV);
-                  float cosTheta = max(0.0, dot(vec3(normal), direction));
+                  float cosTheta = max(0.0, dot(normal, direction));
                   vec2 sampleUV = probeBaseUV + dirUV * (float(probeTileSize) * vec2(probeTexelSizeX, probeTexelSizeY));
 
                   if (isEmissive) {
