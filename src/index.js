@@ -687,12 +687,15 @@ let NUM_CASCADES = 0
 const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
 
 onresize = () => {
-  renderer.setSize(512, 512)
+  const w = Math.pow(2, Math.floor(Math.log2(innerWidth)))
+  const h = Math.pow(2, Math.floor(Math.log2(innerHeight)))
+
+  renderer.setSize(w, h)
   renderer.setPixelRatio(1)
   renderer.getDrawingBufferSize(resolution)
   renderTarget.setSize(...resolution)
   normalTarget.setSize(...resolution)
-  camera.aspect = 512 / 512
+  camera.aspect = w / h
   camera.updateProjectionMatrix()
 
   NUM_CASCADES = 8
