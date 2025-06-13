@@ -495,38 +495,22 @@ const gatherMaterial = new THREE.ShaderMaterial({
     }
 
     void main() {
-      // Sample G-Buffer textures
       vec3 albedo = texture(albedoTexture, vUv).rgb;
       vec3 normal = normalize(texture(normalTexture, vUv).rgb * 2.0 - 1.0);
 
       float currentDepth = linearizeDepth(texture(depthTexture, vUv).r);
-
-      // If pixel is empty draw the sky
-      // if (length(albedo.rgb) == 0.0) {
-      //     gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-      //     return;
-      // }
 
       // bool isEmissive = (normalRaw.a == -1);
       bool isEmissive = length(albedo) > 0.1;
       // bool isEmissive = false;
       bool doBilinear = true;
 
-      // Render the radiance texture for debugging the cascades
       if (!doBilinear) {
-          vec4 radiance = texture(radianceTexture, vUv);
-
-          vec3 upVector = vec3(0.0, 1.0, 0.0);
-          float normalFactor = max(0.0, dot(vec3(normal), upVector) * 0.5 + 0.5);
-
-          vec3 normalModulatedRadiance = vec3(radiance.rgb) * normalFactor;
-          vec3 finalColor = albedo * normalModulatedRadiance;
-
-          gl_FragColor = radiance;
-          // #include <colorspace_fragment>
-          // #include <tonemapping_fragment>
-
-          return;
+        vec4 radiance = texture(radianceTexture, vUv);
+        gl_FragColor = radiance;
+        // #include <colorspace_fragment>
+        // #include <tonemapping_fragment>
+        return;
       }
 
       // Calculate probe grid coordinates
@@ -536,36 +520,36 @@ const gatherMaterial = new THREE.ShaderMaterial({
       vec2 probeFrac = fract(probeCoord);
       probeBase = clamp(probeBase, ivec2(0), ivec2(probeGridSize) - ivec2(2));
 
-      // Default bilinear weights
-      vec4 bilinearWeights = vec4((1.0 - probeFrac.x) * (1.0 - probeFrac.y),
-                                    probeFrac.x * (1.0 - probeFrac.y),
-                                    (1.0 - probeFrac.x) * probeFrac.y,
-                                    probeFrac.x * probeFrac.y);
-
       ivec2 probeOffsets[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
       vec4 probeDepths;
       ivec2 probeCoords[4];
       vec2 probeUVs[4];
 
       for (int i = 0; i < 4; i++) {
-          probeCoords[i] = clamp(ivec2(probeBase) + probeOffsets[i], ivec2(0.0), ivec2(probeGridSize) - 1);
-          probeCoords[i] = clamp(probeCoords[i], ivec2(0), ivec2(probeGridSize) - 1);
-          probeUVs[i] = (vec2(probeCoords[i]) + 0.5) / probeGridSize;
-          probeDepths[i] = linearizeDepth(texture(depthTexture, probeUVs[i]).r);
+        probeCoords[i] = clamp(ivec2(probeBase) + probeOffsets[i], ivec2(0.0), ivec2(probeGridSize) - 1);
+        probeUVs[i] = (vec2(probeCoords[i]) + 0.5) / probeGridSize;
+        probeDepths[i] = linearizeDepth(texture(depthTexture, probeUVs[i]).r);
       }
 
-      // Perform bilateral filtering instead of bilinear 3D, as it is good enough for depth awareness on cascade 0
-      // https://gist.github.com/pixelmager/a4364ea18305ed5ca707d89ddc5f8743
+      // Calculate bilinear weights with depth-aware filtering
+      vec4 bilinearWeights = vec4(
+        (1.0 - probeFrac.x)    * (1.0 - probeFrac.y),
+        probeFrac.x            * (1.0 - probeFrac.y),
+        (1.0 - probeFrac.x)    * probeFrac.y,
+        probeFrac.x            * probeFrac.y
+      );
+
+      // Apply bilateral filtering for depth discontinuities
       float mind = min(min(probeDepths.x, probeDepths.y), min(probeDepths.z, probeDepths.w));
       float maxd = max(max(probeDepths.x, probeDepths.y), max(probeDepths.z, probeDepths.w));
       float diffd = maxd - mind;
       float avg = dot(probeDepths, vec4(0.25));
-      bool d_edge = (diffd / avg) > 0.05; // Pretty sharp for cascade 0
+      bool d_edge = (diffd / avg) > 0.05; // Depth discontinuity threshold
 
       vec4 w = bilinearWeights;
       if (d_edge) {
-          vec4 dd = abs(probeDepths - vec4(currentDepth));
-          w *= vec4(1.0) / (dd + vec4(0.0001));
+        vec4 dd = abs(probeDepths - vec4(currentDepth));
+        w *= vec4(1.0) / (dd + vec4(0.0001));
       }
 
       float wsum = w.x + w.y + w.z + w.w;
@@ -578,31 +562,31 @@ const gatherMaterial = new THREE.ShaderMaterial({
       vec4 probeRadiance[4];
 
       for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
-          vec2 probeBaseUV = vec2(probeCoords[probeIdx]) * float(probeTileSize) * vec2(probeTexelSizeX, probeTexelSizeY);
-          vec4 radianceSum = vec4(0.0);
-          float totalWeight = 0.0;
+        vec2 probeBaseUV = vec2(probeCoords[probeIdx]) * float(probeTileSize) * vec2(probeTexelSizeX, probeTexelSizeY);
+        vec4 radianceSum = vec4(0.0);
+        float totalWeight = 0.0;
 
-          // For each direction, sample and apply cosine weighting
-          for (int y = 0; y < probeTileSize; y++) {
-              for (int x = 0; x < probeTileSize; x++) {
-                  vec2 dirUV = vec2((float(x) + 0.5) / float(probeTileSize), (float(y) + 0.5) / float(probeTileSize));
-                  vec3 direction = octDecode(dirUV);
-                  float cosTheta = max(0.0, dot(normal, normal));
-                  vec2 sampleUV = probeBaseUV + dirUV * (float(probeTileSize) * vec2(probeTexelSizeX, probeTexelSizeY));
+        // For each direction, sample and apply cosine weighting
+        for (int y = 0; y < probeTileSize; y++) {
+          for (int x = 0; x < probeTileSize; x++) {
+            vec2 dirUV = vec2((float(x) + 0.5) / float(probeTileSize), (float(y) + 0.5) / float(probeTileSize));
+            vec3 direction = octDecode(dirUV);
+            float cosTheta = max(0.0, dot(normal, normal));
+            vec2 sampleUV = probeBaseUV + dirUV * (float(probeTileSize) * vec2(probeTexelSizeX, probeTexelSizeY));
 
-                  if (isEmissive) {
-                      vec3 emissiveContribution = vec3(albedo) * cosTheta;
-                      radianceSum += vec4(emissiveContribution, 1.0) * cosTheta;
-                  } else {
-                      vec4 smpl = texture(radianceTexture, sampleUV);
-                      radianceSum += smpl * cosTheta;
-                  }
+            if (isEmissive) {
+              vec3 emissiveContribution = vec3(albedo) * cosTheta;
+              radianceSum += vec4(emissiveContribution, 1.0) * cosTheta;
+            } else {
+              vec4 smpl = texture(radianceTexture, sampleUV);
+              radianceSum += smpl * cosTheta;
+            }
 
-                  totalWeight += cosTheta;
-              }
+            totalWeight += cosTheta;
           }
+        }
 
-          probeRadiance[probeIdx] = (totalWeight > 0.0001) ? (radianceSum / totalWeight) : vec4(0.0);
+        probeRadiance[probeIdx] = (totalWeight > 0.0001) ? (radianceSum / totalWeight) : vec4(0.0);
       }
 
       vec4 finalRadiance = probeRadiance[0] * w.x +
