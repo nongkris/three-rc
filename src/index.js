@@ -28,10 +28,12 @@ gltfLoader.setDRACOLoader(dracoLoader)
 
 // const gltf = await gltfLoader.loadAsync('sponza.glb')
 
-const white = new THREE.Texture(await createImageBitmap(new ImageData(new Uint8ClampedArray([0, 255, 0, 255]), 1, 1)))
+const white = new THREE.Texture(
+  await createImageBitmap(new ImageData(new Uint8ClampedArray([255, 255, 255, 255]), 1, 1)),
+)
 white.needsUpdate = true
 
-const black = new THREE.Texture(await createImageBitmap(new ImageData(new Uint8ClampedArray([5, 5, 5, 255]), 1, 1)))
+const black = new THREE.Texture(await createImageBitmap(new ImageData(new Uint8ClampedArray([1, 1, 1, 255]), 1, 1)))
 black.needsUpdate = true
 
 const gltf = { scene: new THREE.Scene() }
@@ -392,7 +394,7 @@ const rtMaterial = new THREE.ShaderMaterial({
       float occlusion;
 
       if (isHit) {
-        radiance = hit.color;
+        radiance = hit.color * 100.0;
         occlusion = 0.0;
       } else {
         radiance = vec4(0, 0, 0, 1);
@@ -469,6 +471,29 @@ const gatherMaterial = new THREE.ShaderMaterial({
       return normalize(n);
     }
 
+    const float PI = acos(-1.0);
+    // expects values in the range of [0,1]x[0,1], returns values in the [0,1] range.
+    // do not collapse into a single function per: http://byteblacksmith.com/improvements-to-the-canonical-one-liner-glsl-rand-for-opengl-es-2-0/
+    highp float rand(const in vec2 uv) {
+      const highp float a = 12.9898, b = 78.233, c = 43758.5453;
+      highp float dt = dot(uv.xy, vec2(a,b)), sn = mod(dt, PI);
+      return fract(sin(sn) * c);
+    }
+    // based on https://www.shadertoy.com/view/MslGR8
+    vec3 dithering(vec3 color) {
+      // Calculate grid position
+      float grid_position = rand(gl_FragCoord.xy);
+
+      // Shift the individual colors differently, thus making it even harder to see the dithering pattern
+      vec3 dither_shift_RGB = vec3(0.25 / 255.0, -0.25 / 255.0, 0.25 / 255.0);
+
+      // modify shift according to grid position.
+      dither_shift_RGB = mix(2.0 * dither_shift_RGB, -2.0 * dither_shift_RGB, grid_position);
+
+      // shift the color by dither_shift
+      return color + dither_shift_RGB;
+    }
+
     void main() {
       // Sample G-Buffer textures
       vec3 albedo = texture(albedoTexture, vUv).rgb;
@@ -483,8 +508,8 @@ const gatherMaterial = new THREE.ShaderMaterial({
       // }
 
       // bool isEmissive = (normalRaw.a == -1);
-      // bool isEmissive = length(albedo) > 0.01;
-      bool isEmissive = false;
+      bool isEmissive = length(albedo) > 0.1;
+      // bool isEmissive = false;
       bool doBilinear = true;
 
       // Render the radiance texture for debugging the cascades
@@ -562,7 +587,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
               for (int x = 0; x < probeTileSize; x++) {
                   vec2 dirUV = vec2((float(x) + 0.5) / float(probeTileSize), (float(y) + 0.5) / float(probeTileSize));
                   vec3 direction = octDecode(dirUV);
-                  float cosTheta = max(0.0, dot(normal, direction));
+                  float cosTheta = max(0.0, dot(normal, normal));
                   vec2 sampleUV = probeBaseUV + dirUV * (float(probeTileSize) * vec2(probeTexelSizeX, probeTexelSizeY));
 
                   if (isEmissive) {
@@ -587,9 +612,10 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
       vec3 finalColor = albedo * vec3(finalRadiance.rgb);
 
-      gl_FragColor = vec4(finalRadiance.rgb, 1.0);
+      gl_FragColor = vec4(finalColor, 1.0);
       #include <colorspace_fragment>
       #include <tonemapping_fragment>
+      gl_FragColor.rgb = dithering(gl_FragColor.rgb);
     }
   `,
 })
@@ -679,9 +705,12 @@ rtMaterial.uniforms.uvAttribute.value.updateFrom(mergedGeometry.attributes.uv)
 rtMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
 
 const renderTarget = new THREE.WebGLRenderTarget()
+renderTarget.texture.type = THREE.FloatType
 renderTarget.depthTexture = new THREE.DepthTexture(0, 0)
+renderTarget.depthTexture.type = THREE.FloatType
 
 const normalTarget = new THREE.WebGLRenderTarget()
+normalTarget.texture.type = THREE.FloatType
 
 let NUM_CASCADES = 0
 const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
@@ -700,6 +729,7 @@ onresize = () => {
 
   NUM_CASCADES = 8
   for (const cascadeTarget of cascadeTargets) {
+    cascadeTarget.texture.type = THREE.FloatType
     cascadeTarget.setSize(...resolution)
   }
   rtMaterial.defines.NUM_CASCADES = '' + NUM_CASCADES
