@@ -280,24 +280,22 @@ const rtMaterial = new THREE.ShaderMaterial({
     vec4 mergeUpperCascade(vec2 probeUV, vec3 rayDir, vec3 currentWorldPos) {
       // Calculate upper cascade parameters
       int upperCascadeLevel  = cascadeLevel + 1;
-      int upperTileSize    = 4 * (1 << upperCascadeLevel);
-      ivec2 upperGridSize = (ivec2(resolution) + upperTileSize - 1) / upperTileSize;
-      int upperRaysPerDim  = 1 << (upperCascadeLevel + 2);
 
-      // Bilinear probe interpolation setup
-      vec2 upperGridCoord   = probeUV * vec2(upperGridSize) - 0.5;
-      ivec2 upperProbeBase   = ivec2(floor(upperGridCoord));
-      vec2 upperFrac    = fract(upperGridCoord);
+      // Calculate parameters for current cascade
+      int raysPerDim = (1 << (cascadeLevel + 2));
 
-      ivec2 probeOffsets[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+      // Calculate parameters for upper cascade
+      int upperTileSize = probeSpacing * (1 << upperCascadeLevel);
+      ivec2 upperProbeGridSize = (ivec2(resolution) + upperTileSize - 1) / upperTileSize;
+      // int upperRaysPerDim  = 1 << (upperCascadeLevel + 2);
 
       // Direction from current cascade
       vec2 octDir = octEncode(rayDir);
 
-      // Convert to upper cascade direction grid coordinates
-      vec2 dirGridCoord = octDir * float(upperRaysPerDim);
-      ivec2 dirBase = ivec2(floor(dirGridCoord));
-      vec2 dirFrac = fract(dirGridCoord);
+      // Calculate ray indices and fractions for interpolation
+      vec2 dirCoord = octDir * float(raysPerDim);
+      ivec2 dirBase = ivec2(floor(dirCoord));
+      vec2 dirFrac = fract(dirCoord);
 
       vec4 dirBilinearWeights = vec4(
         (1.0 - dirFrac.x) * (1.0 - dirFrac.y),
@@ -306,47 +304,53 @@ const rtMaterial = new THREE.ShaderMaterial({
         dirFrac.x         * dirFrac.y
       );
 
+      // For 3D-aware interpolation, we need probe positions in upper cascade
+      vec2 upperProbeCoord = probeUV * vec2(upperProbeGridSize) - 0.5;
+      ivec2 upperProbeBase = ivec2(floor(upperProbeCoord));
+      vec2 upperProbeFrac = fract(upperProbeCoord);
+      ivec2 probeOffsets[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
       vec4 upperProbeDepths;
-      ivec2 probeCoord[4];
-      vec2 probeUVCenter[4];
+      ivec2 probeCoords[4];
+      vec2 probeUVs[4];
       vec3 probeWorldPos[4];
 
-      // Gather probe data
       for (int i = 0; i < 4; i++) {
-        // Clamp to handle edge cases
-        probeCoord[i] = clamp(upperProbeBase + probeOffsets[i], ivec2(0), ivec2(upperGridSize - 1));
-        probeUVCenter[i] = (vec2(probeCoord[i]) + 0.5) / vec2(upperGridSize);
-        upperProbeDepths[i] = linearizeDepth(texture(depthTexture, probeUVCenter[i]).r);
-        probeWorldPos[i] = reconstructWorldPositionFromLinearDepth(probeUVCenter[i], upperProbeDepths[i]);
+        probeCoords[i] = clamp(upperProbeBase + probeOffsets[i], ivec2(0), ivec2(upperProbeGridSize - 1));
+        probeUVs[i] = (vec2(probeCoords[i]) + 0.5) / vec2(upperProbeGridSize);
+        upperProbeDepths[i] = linearizeDepth(texture(depthTexture, probeUVs[i]).r);
+        probeWorldPos[i] = reconstructWorldPositionFromLinearDepth(probeUVs[i], upperProbeDepths[i]);
       }
 
-      vec2 ratio3d = getBilinear3dRatioIter(probeWorldPos, currentWorldPos, upperFrac, 2);
+      // Calculate 3D-aware interpolation weights
+      vec2 ratio3d = getBilinear3dRatioIter(probeWorldPos, currentWorldPos, upperProbeFrac, 4);
       vec4 bilinearWeights = vec4(
-        (1.0 - ratio3d.x) * (1.0 - ratio3d.y),
-        ratio3d.x         * (1.0 - ratio3d.y),
-        (1.0 - ratio3d.x) * ratio3d.y,
-        ratio3d.x         * ratio3d.y
+        (1.0 - ratio3d.x)  * (1.0 - ratio3d.y),
+        ratio3d.x          * (1.0 - ratio3d.y),
+        (1.0 - ratio3d.x)  * ratio3d.y,
+        ratio3d.x          * ratio3d.y
       );
 
-      // Bilinear interpolation offsets for direction sampling
       ivec2 dirOffsets[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
 
       vec4 accumulatedRadiance = vec4(0.0);
       for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
         float probeWeight = bilinearWeights[probeIdx];
-        if (probeWeight <= 0.0) continue;
+        if (probeWeight <= 0.0001) continue;
 
         vec4 probeRadiance = vec4(0.0);
-        vec2 probeUVCenterLocal = probeUVCenter[probeIdx];
 
         for (int dirIdx = 0; dirIdx < 4; dirIdx++) {
-          // rayDir already had the offset so it's not needed here
-          vec2 dirUV = vec2(dirBase + dirOffsets[dirIdx]) / float(upperRaysPerDim);
+          ivec2 upperRayIndex = dirBase * 2 + dirOffsets[dirIdx];
 
-          vec2 dirOffset = (dirUV - 0.5) / vec2(upperGridSize);
-          vec2 sampleUV = probeUVCenterLocal + dirOffset;
+          // For direction-first layout, the texture coordinates are:
+          // (rayIndex * probeGridSize + probeIndex)
+          // This puts the probe grid for each direction adjacent to each other
+          vec2 texelPos = vec2(upperRayIndex) * vec2(upperProbeGridSize) + vec2(probeCoords[probeIdx]);
 
+          vec2 sampleUV = (texelPos + 0.5) / resolution;
           vec4 smpl = texture(cascadeTexture, sampleUV);
+
           probeRadiance += smpl * dirBilinearWeights[dirIdx];
         }
 
@@ -360,15 +364,13 @@ const rtMaterial = new THREE.ShaderMaterial({
       ivec2 pixel = ivec2(gl_FragCoord.xy);
       int tileSize = probeSpacing * (1 << cascadeLevel);
       int raysPerDim = (1 << (cascadeLevel + 2));
-
       ivec2 probeGridSize = (ivec2(resolution) + tileSize - 1) / tileSize;
-      vec2 probeUV = (vec2(pixel / tileSize) + 0.5) / vec2(probeGridSize);
 
+      vec2 probeUV = (vec2(pixel % probeGridSize) + 0.5) / vec2(probeGridSize);
       float probeDepth = linearizeDepth(texture(depthTexture, probeUV).r);
       vec3 worldPos = reconstructWorldPositionFromLinearDepth(probeUV, probeDepth);
 
-      vec2 rayXY = vec2(pixel % tileSize) / float(tileSize) * float(raysPerDim);
-      vec2 rayUV = (rayXY + 0.5) / float(raysPerDim);
+      vec2 rayUV = (vec2(pixel / probeGridSize) + 0.5) / float(raysPerDim);
       vec3 rayDir = octDecode(rayUV);
 
       const float baseCascadeRange = 0.016; // Magic number with try and error
@@ -503,15 +505,6 @@ const gatherMaterial = new THREE.ShaderMaterial({
       // bool isEmissive = (normalRaw.a == -1);
       bool isEmissive = length(albedo) > 0.1;
       // bool isEmissive = false;
-      bool doBilinear = true;
-
-      if (!doBilinear) {
-        vec4 radiance = texture(radianceTexture, vUv);
-        gl_FragColor = radiance;
-        // #include <colorspace_fragment>
-        // #include <tonemapping_fragment>
-        return;
-      }
 
       // Calculate probe grid coordinates
       vec2 probeGridSize = vec2(resolution.x * 0.25, resolution.y * 0.25);
@@ -555,35 +548,36 @@ const gatherMaterial = new THREE.ShaderMaterial({
       float wsum = w.x + w.y + w.z + w.w;
       w /= wsum;
 
-      const int probeTileSize = 4; // Cascade 0 octahedrons are always 4 on both dimensions
-      float probeTexelSizeX = 1.0 / (probeGridSize.x * float(probeTileSize));
-      float probeTexelSizeY = 1.0 / (probeGridSize.y * float(probeTileSize));
+      // Direction-first layout sampling parameters
+      const int probeTileSize = 4; // Cascade 0 octahedrons are always 4x4
 
       vec4 probeRadiance[4];
 
+      // Sample radiance for each probe using direction-first layout
       for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
-        vec2 probeBaseUV = vec2(probeCoords[probeIdx]) * float(probeTileSize) * vec2(probeTexelSizeX, probeTexelSizeY);
         vec4 radianceSum = vec4(0.0);
         float totalWeight = 0.0;
 
-        // For each direction, sample and apply cosine weighting
-        for (int y = 0; y < probeTileSize; y++) {
-          for (int x = 0; x < probeTileSize; x++) {
-            vec2 dirUV = vec2((float(x) + 0.5) / float(probeTileSize), (float(y) + 0.5) / float(probeTileSize));
-            vec3 direction = octDecode(dirUV);
-            float cosTheta = max(0.0, dot(normal, normal));
-            vec2 sampleUV = probeBaseUV + dirUV * (float(probeTileSize) * vec2(probeTexelSizeX, probeTexelSizeY));
+        for (int directionIndex = 0; directionIndex < (probeTileSize * probeTileSize); directionIndex++) {
+          ivec2 dirXY = ivec2(directionIndex % probeTileSize, directionIndex / probeTileSize);
 
-            if (isEmissive) {
-              vec3 emissiveContribution = vec3(albedo) * cosTheta;
-              radianceSum += vec4(emissiveContribution, 1.0) * cosTheta;
-            } else {
-              vec4 smpl = texture(radianceTexture, sampleUV);
-              radianceSum += smpl * cosTheta;
-            }
+          vec2 dirUV =  (vec2(dirXY) + 0.5) / float(probeTileSize);
+          vec3 direction = octDecode(dirUV);
+          float cosTheta = max(0.0, dot(normal, direction));
+          cosTheta = 1.0;
 
-            totalWeight += cosTheta;
+          if (isEmissive) {
+            vec3 emissiveContribution = vec3(albedo) * cosTheta;
+            radianceSum += vec4(emissiveContribution, 1.0) * cosTheta;
+          } else {
+            // Calculate texture coordinates for direction-first layout
+            // Each direction (dirX, dirY) has its own complete probe grid
+            ivec2 sampleCoord = dirXY * ivec2(probeGridSize) + probeCoords[probeIdx];
+            vec4 smpl = texelFetch(radianceTexture, sampleCoord, 0);
+            radianceSum += smpl * cosTheta;
           }
+
+          totalWeight += cosTheta;
         }
 
         probeRadiance[probeIdx] = (totalWeight > 0.0001) ? (radianceSum / totalWeight) : vec4(0.0);
