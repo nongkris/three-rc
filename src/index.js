@@ -18,44 +18,44 @@ document.body.appendChild(renderer.domElement)
 THREE.Texture.DEFAULT_ANISOTROPY = renderer.capabilities.getMaxAnisotropy()
 
 const camera = new THREE.PerspectiveCamera(75)
-camera.position.set(1.2, 2.6, -1.3).divideScalar(5)
-// camera.position.y = 2
+camera.position.set(2.590382625413774, 2.1460474077233154, 0.49880073071214004)
+// camera.position.set(1.2, 2.6, -1.3).divideScalar(5)
+
+const controls = new OrbitControls(camera, renderer.domElement)
+controls.target.set(-0.322375941979306, 1.1868805489553553, 0.1008855825719789)
+controls.update()
 
 const gltfLoader = new GLTFLoader()
 const dracoLoader = new DRACOLoader()
 dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.5/')
 gltfLoader.setDRACOLoader(dracoLoader)
 
-// const gltf = await gltfLoader.loadAsync('sponza.glb')
+const gltf = await gltfLoader.loadAsync('sponza.glb')
 
-const white = new THREE.Texture(
-  await createImageBitmap(new ImageData(new Uint8ClampedArray([255, 255, 255, 255]), 1, 1)),
-)
-white.needsUpdate = true
+// const white = new THREE.Texture(await createImageBitmap(new ImageData(new Uint8ClampedArray([255, 0, 0, 255]), 1, 1)))
+// white.needsUpdate = true
 
-const black = new THREE.Texture(await createImageBitmap(new ImageData(new Uint8ClampedArray([1, 1, 1, 255]), 1, 1)))
-black.needsUpdate = true
+// const black = new THREE.Texture(await createImageBitmap(new ImageData(new Uint8ClampedArray([1, 1, 1, 255]), 1, 1)))
+// black.needsUpdate = true
 
-const gltf = { scene: new THREE.Scene() }
-const cube = new THREE.Mesh(
-  new THREE.BoxGeometry(0.2, 0.2, 0.2),
-  new THREE.MeshBasicMaterial({
-    map: white,
-  }),
-)
-gltf.scene.add(cube)
-const plane = new THREE.Mesh(
-  new THREE.PlaneGeometry(),
-  new THREE.MeshBasicMaterial({
-    map: black,
-  }),
-)
-plane.rotation.x = -Math.PI / 2
-plane.scale.setScalar(5)
-plane.position.y = -0.1
-gltf.scene.add(plane)
-
-const controls = new OrbitControls(camera, renderer.domElement)
+// const gltf = { scene: new THREE.Scene() }
+// const cube = new THREE.Mesh(
+//   new THREE.BoxGeometry(0.2, 0.2, 0.2),
+//   new THREE.MeshBasicMaterial({
+//     map: white,
+//   }),
+// )
+// gltf.scene.add(cube)
+// const plane = new THREE.Mesh(
+//   new THREE.PlaneGeometry(),
+//   new THREE.MeshBasicMaterial({
+//     map: black,
+//   }),
+// )
+// plane.rotation.x = -Math.PI / 2
+// plane.scale.setScalar(5)
+// plane.position.y = -0.1
+// gltf.scene.add(plane)
 
 const resolution = new THREE.Vector2()
 
@@ -396,7 +396,7 @@ const rtMaterial = new THREE.ShaderMaterial({
       float occlusion;
 
       if (isHit) {
-        radiance = hit.color * 100.0;
+        radiance = hit.color;
         occlusion = 0.0;
       } else {
         radiance = vec4(0, 0, 0, 1);
@@ -497,14 +497,14 @@ const gatherMaterial = new THREE.ShaderMaterial({
     }
 
     void main() {
-      vec3 albedo = texture(albedoTexture, vUv).rgb;
+      vec3 albedo = sRGBTransferOETF(texture(albedoTexture, vUv)).rgb;
       vec3 normal = normalize(texture(normalTexture, vUv).rgb * 2.0 - 1.0);
 
       float currentDepth = linearizeDepth(texture(depthTexture, vUv).r);
 
       // bool isEmissive = (normalRaw.a == -1);
-      bool isEmissive = length(albedo) > 0.1;
-      // bool isEmissive = false;
+      // bool isEmissive = albedo.r > 0.9 && albedo.g > 0.9 && albedo.b > 0.9;
+      bool isEmissive = false;
 
       // Calculate probe grid coordinates
       vec2 probeGridSize = vec2(resolution.x * 0.25, resolution.y * 0.25);
@@ -683,31 +683,25 @@ rtMaterial.uniforms.uvAttribute.value.updateFrom(mergedGeometry.attributes.uv)
 rtMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
 
 const renderTarget = new THREE.WebGLRenderTarget()
-renderTarget.texture.type = THREE.FloatType
+renderTarget.texture.colorSpace = THREE.SRGBColorSpace
 renderTarget.depthTexture = new THREE.DepthTexture(0, 0)
-renderTarget.depthTexture.type = THREE.FloatType
 
 const normalTarget = new THREE.WebGLRenderTarget()
-normalTarget.texture.type = THREE.FloatType
 
 let NUM_CASCADES = 0
 const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
 
 onresize = () => {
-  const w = Math.pow(2, Math.floor(Math.log2(innerWidth)))
-  const h = Math.pow(2, Math.floor(Math.log2(innerHeight)))
-
-  renderer.setSize(w, h)
-  renderer.setPixelRatio(1)
+  renderer.setSize(innerWidth, innerHeight)
+  renderer.setPixelRatio(devicePixelRatio)
   renderer.getDrawingBufferSize(resolution)
   renderTarget.setSize(...resolution)
   normalTarget.setSize(...resolution)
-  camera.aspect = w / h
+  camera.aspect = innerWidth / innerHeight
   camera.updateProjectionMatrix()
 
   NUM_CASCADES = 8
   for (const cascadeTarget of cascadeTargets) {
-    cascadeTarget.texture.type = THREE.FloatType
     cascadeTarget.setSize(...resolution)
   }
   rtMaterial.defines.NUM_CASCADES = '' + NUM_CASCADES
