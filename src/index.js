@@ -32,27 +32,15 @@ gltfLoader.setDRACOLoader(dracoLoader)
 
 const gltf = await gltfLoader.loadAsync('sponza.glb')
 
-const white = new THREE.Texture(
-  await createImageBitmap(new ImageData(new Uint8ClampedArray([255, 255, 255, 255]), 1, 1)),
-)
-white.needsUpdate = true
-
-const black = new THREE.Texture(await createImageBitmap(new ImageData(new Uint8ClampedArray([1, 1, 1, 255]), 1, 1)))
-black.needsUpdate = true
-
 // const gltf = { scene: new THREE.Scene() }
 // const cube = new THREE.Mesh(
 //   new THREE.BoxGeometry(0.2, 0.2, 0.2),
-//   new THREE.MeshBasicMaterial({
-//     map: white,
-//   }),
+//   new THREE.MeshBasicMaterial({ color: new THREE.Color(1, 1, 1) }),
 // )
 // gltf.scene.add(cube)
 // const plane = new THREE.Mesh(
 //   new THREE.PlaneGeometry(),
-//   new THREE.MeshBasicMaterial({
-//     map: black,
-//   }),
+//   new THREE.MeshBasicMaterial({ color: new THREE.Color(1 / 255, 1 / 255, 1 / 255) }),
 // )
 // plane.rotation.x = -Math.PI / 2
 // plane.scale.setScalar(5)
@@ -105,9 +93,9 @@ const rtMaterial = new THREE.ShaderMaterial({
     ${BVHShaderGLSL.bvh_ray_functions}
 
     struct Material {
-      int map;
-      float alphaTest;
       bool isEmissive;
+      // int map;
+      // float alphaTest;
     };
     uniform Material[DEPTH] materials;
 
@@ -119,7 +107,6 @@ const rtMaterial = new THREE.ShaderMaterial({
     uniform sampler2D depthTexture;
 
     uniform mat4 projectionMatrix;
-    uniform mat4 projectionMatrixInverse;
     uniform mat4 viewMatrixInverse;
     uniform sampler2D normalAttribute;
     uniform sampler2D uvAttribute;
@@ -155,6 +142,7 @@ const rtMaterial = new THREE.ShaderMaterial({
 
     bool traceScene(const Ray ray, inout Hit hit) {
       vec4 color = vec4(0);
+      vec3 normal = vec3(0, 0, 1);
       vec3 rayPosition = ray.origin + ray.direction * ray.minDistance;
 
       uvec4 faceIndices = uvec4(0u);
@@ -179,31 +167,29 @@ const rtMaterial = new THREE.ShaderMaterial({
           Material material = materials[id];
 
           if (id == 103u) {
-            isEmissive = true;
             color = vec4(1);
-            break;
           }
 
           isEmissive = material.isEmissive;
 
-          if (material.map != -1) {
-            vec2 uv = textureSampleBarycoord(uvAttribute, barycoord, faceIndices.xyz).xy;
+          // if (material.map != -1) {
+          //   vec2 uv = textureSampleBarycoord(uvAttribute, barycoord, faceIndices.xyz).xy;
 
-            vec4 diffuse = texture(map, vec3(uv, material.map));
-            if (diffuse.a < material.alphaTest) {
-              vec3 point = rayPosition + ray.direction * dist;
-              vec3 absPoint = abs(point);
-              float maxPoint = max(absPoint.x, max(absPoint.y, absPoint.z));
-              vec3 offset = -faceNormal;
-              rayPosition = point + offset * (maxPoint + 1.0) * RAY_OFFSET;
+          //   vec4 diffuse = texture(map, vec3(uv, material.map));
+          //   if (diffuse.a < material.alphaTest) {
+          //     vec3 point = rayPosition + ray.direction * dist;
+          //     vec3 absPoint = abs(point);
+          //     float maxPoint = max(absPoint.x, max(absPoint.y, absPoint.z));
+          //     vec3 offset = -faceNormal;
+          //     rayPosition = point + offset * (maxPoint + 1.0) * RAY_OFFSET;
 
-              continue;
-            }
+          //     continue;
+          //   }
 
-            color = diffuse;
-          }
+          //   color = diffuse;
+          // }
 
-          vec3 normal = textureSampleBarycoord(normalAttribute, barycoord, faceIndices.xyz).xyz;
+          // normal = textureSampleBarycoord(normalAttribute, barycoord, faceIndices.xyz).xyz;
 
           // uint seed = lowbias32(id);
           // color = vec4(vec3(seed & 255u, (seed >> 8u) & 255u, (seed >> 16u) & 255u) / 255.0, 1);
@@ -213,7 +199,7 @@ const rtMaterial = new THREE.ShaderMaterial({
       }
 
       hit.color = color;
-      hit.normal = faceNormal;
+      hit.normal = normal;
       hit.isEmissive = isEmissive;
 
       return isHit;
@@ -617,9 +603,14 @@ rtMaterial.defines.DEPTH = '' + depth
 let geometryId = 0
 let mapIndex = 0
 
-const cube = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial({ map: white }))
+const cube = new THREE.Mesh(
+  new THREE.BoxGeometry(),
+  new THREE.MeshStandardMaterial({ emissive: new THREE.Color(0xffffff), emissiveIntensity: 1 }),
+)
 cube.position.y = 0.5
 gltf.scene.add(cube)
+
+const _defaultEmissive = new THREE.Color(0x000000)
 
 const geometries = []
 gltf.scene.updateMatrixWorld()
@@ -636,10 +627,19 @@ gltf.scene.traverse((node) => {
     geometry.attributes.id.array.fill(geometryId++)
     geometry.applyMatrix4(node.matrixWorld)
 
+    const isEmissive =
+      node.material.emissive &&
+      node.material.emissive.r > 0 &&
+      node.material.emissive.g > 0 &&
+      node.material.emissive.b > 0 &&
+      node.material.emissiveIntensity > 0
+
     rtMaterial.uniforms.materials.value.push({
-      map: node.material.map ? mapIndex++ : -1,
-      alphaTest: node.material.alphaTest,
-      isEmissive: node.geometry.type === 'BoxGeometry' ? 1 : 0,
+      isEmissive,
+      // emissiveIntensity: node.material.emissiveIntensity ?? 0,
+      // emissive: node.material.emissive ?? _defaultEmissive,
+      // map: node.material.map ? mapIndex++ : -1,
+      // alphaTest: node.material.alphaTest,
     })
 
     geometries.push(geometry)
@@ -675,6 +675,7 @@ onresize = () => {
 
   NUM_CASCADES = NUM_CASCADES = Math.ceil(Math.log(Math.max(w, h), 4))
   for (const cascadeTarget of cascadeTargets) {
+    cascadeTarget.texture.type = THREE.HalfFloatType
     cascadeTarget.setSize(...resolution)
   }
   rtMaterial.defines.NUM_CASCADES = '' + NUM_CASCADES
