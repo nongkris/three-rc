@@ -400,6 +400,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
     depthTexture: { value: null },
     normalTexture: { value: null },
     resolution: { value: resolution },
+    viewMatrixInverse: { value: camera.matrixWorld },
   },
   vertexShader: /* glsl */ `
     out vec2 vUv;
@@ -415,6 +416,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
     uniform sampler2D albedoTexture;
     uniform sampler2D depthTexture;
     uniform sampler2D normalTexture;
+    uniform mat4 viewMatrixInverse;
     uniform vec2 resolution;
     in vec2 vUv;
 
@@ -464,7 +466,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
     void main() {
       vec3 albedo = sRGBTransferOETF(texture(albedoTexture, vUv)).rgb;
-      vec3 normal = normalize(texture(normalTexture, vUv).rgb * 2.0 - 1.0);
+      vec3 normal = normalize((viewMatrixInverse * vec4(texture(normalTexture, vUv).rgb * 2.0 - 1.0, 0)).xyz);
 
       float currentDepth = linearizeDepth(texture(depthTexture, vUv).r);
 
