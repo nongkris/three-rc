@@ -477,9 +477,15 @@ const gatherMaterial = new THREE.ShaderMaterial({
     uniform vec2 resolution;
     in vec2 vUv;
 
+    #include <common>
+    #include <dithering_pars_fragment>
+
     // https://twitter.com/SebAaltonen/status/1772577195338113454
     float linearizeDepth(float depth) {
-      return -projectionMatrix[3][2] / (projectionMatrix[2][2] + (depth * 2.0 - 1.0));
+      #ifndef USE_REVERSEDEPTHBUF
+        depth = depth * 2.0 - 1.0;
+      #endif
+      return -projectionMatrix[3][2] / (projectionMatrix[2][2] + depth);
     }
 
     // https://jcgt.org/published/0003/02/01/paper.pdf
@@ -496,29 +502,6 @@ const gatherMaterial = new THREE.ShaderMaterial({
       vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
       if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * signNotZero(n.xy);
       return normalize(n);
-    }
-
-    const float PI = acos(-1.0);
-    // expects values in the range of [0,1]x[0,1], returns values in the [0,1] range.
-    // do not collapse into a single function per: http://byteblacksmith.com/improvements-to-the-canonical-one-liner-glsl-rand-for-opengl-es-2-0/
-    highp float rand(const in vec2 uv) {
-      const highp float a = 12.9898, b = 78.233, c = 43758.5453;
-      highp float dt = dot(uv.xy, vec2(a,b)), sn = mod(dt, PI);
-      return fract(sin(sn) * c);
-    }
-    // based on https://www.shadertoy.com/view/MslGR8
-    vec3 dithering(vec3 color) {
-      // Calculate grid position
-      float grid_position = rand(gl_FragCoord.xy);
-
-      // Shift the individual colors differently, thus making it even harder to see the dithering pattern
-      vec3 dither_shift_RGB = vec3(0.25 / 255.0, -0.25 / 255.0, 0.25 / 255.0);
-
-      // modify shift according to grid position.
-      dither_shift_RGB = mix(2.0 * dither_shift_RGB, -2.0 * dither_shift_RGB, grid_position);
-
-      // shift the color by dither_shift
-      return color + dither_shift_RGB;
     }
 
     void main() {
@@ -605,9 +588,10 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
       #include <colorspace_fragment>
       #include <tonemapping_fragment>
-      gl_FragColor.rgb = dithering(gl_FragColor.rgb);
+      #include <dithering_fragment>
     }
   `,
+  dithering: true,
 })
 
 const gatherPass = new THREE.Mesh(undefined, gatherMaterial)
