@@ -1,7 +1,6 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js'
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import {
   MeshBVH,
@@ -11,6 +10,61 @@ import {
   BVHShaderGLSL,
   SAH,
 } from 'three-mesh-bvh'
+
+function mergeGeometries(geometries) {
+  let count = 0
+  const attributes = new Map()
+
+  for (const geometry of geometries) {
+    count += geometry.index.count
+    for (const key in geometry.attributes) {
+      const attribute = geometry.attributes[key]
+
+      const itemSize = attributes.get(key)
+      if (itemSize === undefined || itemSize < attribute.itemSize) {
+        attributes.set(key, attribute.itemSize)
+      }
+    }
+  }
+
+  const geometry = new THREE.BufferGeometry()
+
+  const indices = new Uint32Array(count)
+  let indicesOffset = 0
+  let vertexOffset = 0
+  for (const geometry of geometries) {
+    for (let i = 0; i < geometry.index.count; i++) {
+      indices[indicesOffset++] = geometry.index.array[i] + vertexOffset
+    }
+    vertexOffset += geometry.attributes.position.count
+  }
+  geometry.setIndex(new THREE.BufferAttribute(indices, 1))
+
+  for (const [name, itemSize] of attributes) {
+    const array = new Float32Array(count * itemSize)
+    let offset = 0
+
+    for (const geometry of geometries) {
+      const vertexCount = geometry.attributes.position.count
+      const vertexLength = vertexCount * itemSize
+
+      const attribute = geometry.attributes[name]
+      if (attribute) {
+        array.set(attribute.array, offset)
+      } else {
+        for (let i = offset; i < offset + length; i++) {
+          array[i] = 0
+        }
+      }
+
+      offset += vertexLength
+    }
+
+    geometry.setAttribute(name, new THREE.BufferAttribute(array, itemSize))
+  }
+
+  return geometry
+}
 
 const renderer = new THREE.WebGLRenderer({ reverseDepthBuffer: true })
 document.body.appendChild(renderer.domElement)
@@ -620,20 +674,13 @@ const _defaultEmissive = new THREE.Color(0x000000)
 const geometries = []
 gltf.scene.updateMatrixWorld()
 gltf.scene.traverse((node) => {
-  if (node.geometry) {
-    node.material.metalness = 0
-
-    const geometry = new THREE.BufferGeometry()
-    const { position, normal, uv } = node.geometry.clone().toNonIndexed().attributes
-    geometry.setAttribute('position', position)
-    geometry.setAttribute('normal', normal)
-    geometry.setAttribute('uv', uv)
-    geometry.setAttribute('id', new THREE.BufferAttribute(new Uint32Array(position.count), 1))
-    geometry.attributes.id.array.fill(geometryId++)
+  if (node.isMesh) {
+    const geometry = node.geometry.clone()
+    geometry.setAttribute('id', new THREE.BufferAttribute(new Uint32Array(geometry.index.count).fill(geometryId++), 1))
     geometry.applyMatrix4(node.matrixWorld)
+    geometries.push(geometry)
 
     const isEmissive =
-      node.material.emissive &&
       node.material.emissive.r > 0 &&
       node.material.emissive.g > 0 &&
       node.material.emissive.b > 0 &&
@@ -646,8 +693,6 @@ gltf.scene.traverse((node) => {
       // map: node.material.map ? mapIndex++ : -1,
       // alphaTest: node.material.alphaTest,
     })
-
-    geometries.push(geometry)
   }
 })
 const mergedGeometry = mergeGeometries(geometries)
