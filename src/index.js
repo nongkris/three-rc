@@ -12,7 +12,7 @@ import {
   SAH,
 } from 'three-mesh-bvh'
 
-const renderer = new THREE.WebGLRenderer()
+const renderer = new THREE.WebGLRenderer({ reverseDepthBuffer: true })
 document.body.appendChild(renderer.domElement)
 
 THREE.Texture.DEFAULT_ANISOTROPY = renderer.capabilities.getMaxAnisotropy()
@@ -223,7 +223,10 @@ const rtMaterial = new THREE.ShaderMaterial({
 
     // https://twitter.com/SebAaltonen/status/1772577195338113454
     float linearizeDepth(float depth) {
-      return -projectionMatrix[3][2] / (projectionMatrix[2][2] + (depth * 2.0 - 1.0));
+      #ifndef USE_REVERSEDEPTHBUF
+        depth = depth * 2.0 - 1.0;
+      #endif
+      return -projectionMatrix[3][2] / (projectionMatrix[2][2] + depth);
     }
     vec3 getViewPosition(vec2 uv, float viewZ) {
       vec2 halfTanFov = 1.0 / vec2(projectionMatrix[0][0], projectionMatrix[1][1]);
@@ -466,7 +469,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
     void main() {
       vec3 albedo = sRGBTransferOETF(texture(albedoTexture, vUv)).rgb;
-      vec3 normal = normalize((viewMatrixInverse * vec4(texture(normalTexture, vUv).rgb * 2.0 - 1.0, 0)).xyz);
+      vec3 normal = normalize(texture(normalTexture, vUv).rgb * 2.0 - 1.0);
 
       float currentDepth = linearizeDepth(texture(depthTexture, vUv).r);
 
@@ -569,8 +572,8 @@ gltf.scene.traverse((node) => {
       bitmaps.push(imageBitmap)
       width = Math.max(width, imageBitmap.width)
       height = Math.max(height, imageBitmap.height)
-      depth++
     }
+    depth++
   }
 })
 
@@ -655,10 +658,9 @@ rtMaterial.uniforms.normalAttribute.value.updateFrom(mergedGeometry.attributes.n
 rtMaterial.uniforms.uvAttribute.value.updateFrom(mergedGeometry.attributes.uv)
 rtMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
 
-const renderTarget = new THREE.WebGLRenderTarget()
-renderTarget.depthTexture = new THREE.DepthTexture(0, 0)
-
-const normalTarget = new THREE.WebGLRenderTarget()
+const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, samples: 8 })
+gBufferTarget.depthTexture = new THREE.DepthTexture(0, 0)
+gBufferTarget.depthTexture.type = THREE.FloatType
 
 let NUM_CASCADES = 0
 const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
@@ -670,8 +672,7 @@ onresize = () => {
   renderer.setSize(w, h)
   renderer.setPixelRatio(1)
   renderer.getDrawingBufferSize(resolution)
-  renderTarget.setSize(...resolution)
-  normalTarget.setSize(...resolution)
+  gBufferTarget.setSize(...resolution)
   camera.aspect = w / h
   camera.updateProjectionMatrix()
 
@@ -690,23 +691,101 @@ const scene = new THREE.Scene()
 gltf.scene.add(new THREE.AmbientLight(undefined, Math.PI))
 scene.add(gltf.scene)
 
-const normalScene = gltf.scene.clone()
-normalScene.traverse((node) => {
+gltf.scene.traverse((node) => {
   if (node.material) {
-    node.material = new THREE.MeshNormalMaterial({ normalMap: node.material.normalMap })
+    node.material = new THREE.RawShaderMaterial({
+      glslVersion: '300 es',
+      defines: {
+        USE_MAP: node.material.map !== null ? '1' : '0',
+        USE_NORMAL_MAP: node.material.normalMap !== null ? '1' : '0',
+      },
+      uniforms: {
+        color: { value: node.material.color },
+        opacity: { value: node.material.opacity },
+        alphaTest: { value: node.material.alphaTest },
+        map: { value: node.material.map },
+        normalMap: { value: node.material.normalMap },
+        viewMatrixInverse: { value: camera.matrixWorld },
+      },
+      vertexShader: /* glsl */ `
+        uniform mat4 projectionMatrix;
+        uniform mat4 modelViewMatrix;
+        uniform mat3 normalMatrix;
+
+        in vec2 uv;
+        in vec3 normal;
+        in vec4 tangent;
+        in vec3 position;
+        out vec2 vUv;
+        out vec3 vNormal;
+        out vec3 vTangent;
+        out vec3 vBitangent;
+
+        void main() {
+          vUv = uv;
+          vNormal = normalize(normalMatrix * normal);
+          vTangent = normalize((modelViewMatrix * vec4(tangent.xyz, 0)).xyz);
+          vBitangent = normalize(cross(vNormal, vTangent) * tangent.w);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision mediump float;
+        precision mediump sampler2D;
+
+        uniform vec3 color;
+        uniform float opacity;
+        uniform float alphaTest;
+        uniform sampler2D map;
+        uniform sampler2D normalMap;
+        uniform mat4 viewMatrixInverse;
+
+        in vec2 vUv;
+        in vec3 vNormal;
+        in vec3 vTangent;
+        in vec3 vBitangent;
+        layout(location = 0) out vec4 gDiffuse;
+        layout(location = 1) out vec4 gNormal;
+
+        void main() {
+          vec4 diffuse = vec4(color, opacity);
+          #if USE_MAP
+            diffuse *= texture(map, vUv);
+
+            #ifdef ALPHA_TO_COVERAGE
+              diffuse.a = smoothstep(alphaTest, alphaTest + fwidth(diffuse.a), diffuse.a);
+              if (diffuse.a == 0.0) discard;
+            #else
+              if (diffuse.a < alphaTest) discard;
+            #endif
+          #endif
+
+          vec3 normal = normalize(vNormal);
+          #if USE_NORMAL_MAP
+            mat3 TBN = mat3(normalize(vTangent), normalize(vBitangent), normal);
+            normal = texture(normalMap, vUv).rgb * 2.0 - 1.0;
+            normal = normalize(TBN * normal);
+          #endif
+          normal *= gl_FrontFacing ? 1.0 : - 1.0;
+          normal = (viewMatrixInverse * vec4(normal, 0)).xyz;
+
+          gDiffuse = diffuse;
+          gNormal = vec4(normal * 0.5 + 0.5, 1);
+        }
+      `,
+      alphaToCoverage: node.material.alphaTest > 0,
+      transparent: node.material.opacity < 1,
+      depthWrite: node.material.opacity >= 1,
+      side: THREE.DoubleSide,
+    })
   }
 })
 
 renderer.setAnimationLoop(() => {
-  renderer.setRenderTarget(renderTarget)
+  renderer.setRenderTarget(gBufferTarget)
   renderer.render(scene, camera)
-  renderer.setRenderTarget(normalTarget)
-  renderer.render(normalScene, camera)
 
-  rtMaterial.uniforms.depthTexture.value = renderTarget.depthTexture
-  gatherMaterial.uniforms.albedoTexture.value = renderTarget.texture
-  gatherMaterial.uniforms.depthTexture.value = renderTarget.depthTexture
-
+  rtMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture
   for (let i = NUM_CASCADES - 1; i >= 0; i--) {
     const [read, write] = cascadeTargets.reverse()
     renderer.setRenderTarget(write)
@@ -716,7 +795,9 @@ renderer.setAnimationLoop(() => {
   }
 
   renderer.setRenderTarget(null)
-  gatherMaterial.uniforms.normalTexture.value = normalTarget.texture
+  gatherMaterial.uniforms.albedoTexture.value = gBufferTarget.textures[0]
+  gatherMaterial.uniforms.normalTexture.value = gBufferTarget.textures[1]
+  gatherMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture
   gatherMaterial.uniforms.radianceTexture.value = cascadeTargets[1].texture
   renderer.render(gatherPass, camera)
 })
