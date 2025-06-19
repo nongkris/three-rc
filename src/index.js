@@ -675,7 +675,7 @@ onresize = () => {
   camera.aspect = w / h
   camera.updateProjectionMatrix()
 
-  NUM_CASCADES = NUM_CASCADES = Math.ceil(Math.log(Math.max(...resolution), 4))
+  NUM_CASCADES = Math.ceil(Math.log(Math.max(...resolution), 4))
   for (const cascadeTarget of cascadeTargets) {
     cascadeTarget.texture.type = THREE.HalfFloatType
     cascadeTarget.setSize(...resolution)
