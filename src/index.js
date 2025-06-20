@@ -96,6 +96,8 @@ const rtMaterial = new THREE.ShaderMaterial({
     idAttribute: { value: new UIntVertexAttributeTexture() },
     materials: { value: [] },
     viewMatrixInverse: { value: camera.matrixWorld },
+    doAccumulation: { value: false },
+    accumulationTexture: { value: null },
   },
   vertexShader: /* glsl */ `
     out vec2 vUv;
@@ -123,6 +125,8 @@ const rtMaterial = new THREE.ShaderMaterial({
     uniform float intervalLength;
     uniform sampler2D cascadeTexture;
     uniform sampler2D depthTexture;
+    uniform sampler2D accumulationTexture;
+    uniform bool doAccumulation;
 
     uniform mat4 projectionMatrix;
     uniform mat4 viewMatrixInverse;
@@ -331,7 +335,13 @@ const rtMaterial = new THREE.ShaderMaterial({
       float occlusion;
 
       if (isHit) {
-        radiance = hit.isEmissive ? hit.color : vec4(0, 0, 0, 1);
+        if (hit.isEmissive) {
+          radiance = hit.color;
+        } else if (doAccumulation) {
+          radiance = texture(accumulationTexture, probeUV);
+        } else {
+          radiance = vec4(0, 0, 0, 1);
+        }
         occlusion = 0.0;
       } else {
         radiance = vec4(0, 0, 0, 1);
@@ -384,9 +394,6 @@ const gatherMaterial = new THREE.ShaderMaterial({
     uniform mat4 viewMatrixInverse;
     uniform vec2 resolution;
     in vec2 vUv;
-
-    #include <common>
-    #include <dithering_pars_fragment>
 
     // https://twitter.com/SebAaltonen/status/1772577195338113454
     float linearizeDepth(float depth) {
@@ -493,6 +500,39 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
       vec4 finalRadiance = probeRadiance[0] * w.x + probeRadiance[1] * w.y + probeRadiance[2] * w.z + probeRadiance[3] * w.w;
       gl_FragColor = vec4(albedo * vec3(finalRadiance.rgb), 1);
+    }
+  `,
+})
+
+const gatherPass = new THREE.Mesh(undefined, gatherMaterial)
+gatherPass.geometry.setDrawRange(0, 3)
+gatherPass.frustumCulled = false
+
+const blitMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    tMap: { value: null },
+    targetResolution: { value: new THREE.Vector2() },
+  },
+  vertexShader: /* glsl */ `
+    out vec2 vUv;
+
+    void main() {
+      vUv = vec2(gl_VertexID << 1 & 2, gl_VertexID & 2);
+      gl_Position = vec4(vUv * 2.0 - 1.0, 0, 1);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tMap;
+    uniform vec2 targetResolution;
+    in vec2 vUv;
+
+    #include <common>
+    #include <dithering_pars_fragment>
+
+    void main() {
+      vec2 offset = floor((vec2(textureSize(tMap, 0)) - targetResolution) * 0.5);
+      ivec2 texel = ivec2(gl_FragCoord.xy + offset);
+      gl_FragColor = texelFetch(tMap, texel, 0);
 
       #include <colorspace_fragment>
       #include <tonemapping_fragment>
@@ -502,9 +542,9 @@ const gatherMaterial = new THREE.ShaderMaterial({
   dithering: true,
 })
 
-const gatherPass = new THREE.Mesh(undefined, gatherMaterial)
-gatherPass.geometry.setDrawRange(0, 3)
-gatherPass.frustumCulled = false
+const blitPass = new THREE.Mesh(undefined, blitMaterial)
+blitPass.geometry.setDrawRange(0, 3)
+blitPass.frustumCulled = false
 
 let geometryId = 0
 
@@ -636,17 +676,25 @@ const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, samples: 8 }
 gBufferTarget.depthTexture = new THREE.DepthTexture(0, 0)
 gBufferTarget.depthTexture.type = THREE.FloatType
 
+const blitTarget = new THREE.WebGLRenderTarget()
+blitTarget.texture.type = THREE.HalfFloatType
+
 let NUM_CASCADES = 0
 const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
 
 onresize = () => {
-  const w = Math.pow(2, Math.floor(Math.log2(innerWidth)))
-  const h = Math.pow(2, Math.floor(Math.log2(innerHeight)))
+  const dpr = Math.min(2, Math.max(1, devicePixelRatio))
 
-  renderer.setSize(w, h)
-  renderer.setPixelRatio(1)
-  renderer.getDrawingBufferSize(resolution)
+  renderer.setSize(innerWidth, innerHeight)
+  renderer.setPixelRatio(dpr)
+  renderer.getDrawingBufferSize(blitMaterial.uniforms.targetResolution.value)
+
+  const w = Math.pow(2, Math.ceil(Math.log2(innerWidth)))
+  const h = Math.pow(2, Math.ceil(Math.log2(innerHeight)))
+
+  resolution.set(Math.floor(w * dpr), Math.floor(h * dpr))
   gBufferTarget.setSize(...resolution)
+  blitTarget.setSize(...resolution)
   camera.aspect = w / h
   camera.updateProjectionMatrix()
 
@@ -660,7 +708,24 @@ onresize = () => {
 }
 onresize()
 
+let isMoving = false
+let frame = 0
+
+controls.addEventListener('start', () => (isMoving = true))
+controls.addEventListener('end', () => (isMoving = false))
+
 renderer.setAnimationLoop(() => {
+  rtMaterial.uniforms.accumulationTexture.value = blitTarget.texture
+  if (isMoving) {
+    frame = -1
+    rtMaterial.uniforms.doAccumulation.value = false
+  } else {
+    frame++
+    if (frame == 1) blitTarget.dispose() // clear
+    if (frame > 0) {
+      rtMaterial.uniforms.doAccumulation.value = true
+    }
+  }
   renderer.setRenderTarget(gBufferTarget)
   renderer.render(gltf.scene, camera)
 
@@ -673,10 +738,14 @@ renderer.setAnimationLoop(() => {
     renderer.render(rtPass, camera)
   }
 
-  renderer.setRenderTarget(null)
+  renderer.setRenderTarget(blitTarget)
   gatherMaterial.uniforms.albedoTexture.value = gBufferTarget.textures[0]
   gatherMaterial.uniforms.normalTexture.value = gBufferTarget.textures[1]
   gatherMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture
   gatherMaterial.uniforms.radianceTexture.value = cascadeTargets[1].texture
   renderer.render(gatherPass, camera)
+
+  renderer.setRenderTarget(null)
+  blitMaterial.uniforms.tMap.value = blitTarget.texture
+  renderer.render(blitPass, camera)
 })
