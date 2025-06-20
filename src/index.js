@@ -677,51 +677,7 @@ gltf.scene.traverse((node) => {
       // map: node.material.map ? mapIndex++ : -1,
       // alphaTest: node.material.alphaTest,
     })
-  }
-})
-const mergedGeometry = mergeGeometries(geometries)
 
-const bvh = new MeshBVH(mergedGeometry, { maxLeafTris: 1, strategy: SAH })
-rtMaterial.uniforms.bvh.value.updateFrom(bvh)
-rtMaterial.uniforms.normalAttribute.value.updateFrom(mergedGeometry.attributes.normal)
-rtMaterial.uniforms.uvAttribute.value.updateFrom(mergedGeometry.attributes.uv)
-rtMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
-
-const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, samples: 8 })
-gBufferTarget.depthTexture = new THREE.DepthTexture(0, 0)
-gBufferTarget.depthTexture.type = THREE.FloatType
-
-let NUM_CASCADES = 0
-const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
-
-onresize = () => {
-  const w = Math.pow(2, Math.floor(Math.log2(innerWidth)))
-  const h = Math.pow(2, Math.floor(Math.log2(innerHeight)))
-
-  renderer.setSize(w, h)
-  renderer.setPixelRatio(1)
-  renderer.getDrawingBufferSize(resolution)
-  gBufferTarget.setSize(...resolution)
-  camera.aspect = w / h
-  camera.updateProjectionMatrix()
-
-  NUM_CASCADES = Math.ceil(Math.log(Math.max(...resolution), 4))
-  for (const cascadeTarget of cascadeTargets) {
-    cascadeTarget.texture.type = THREE.HalfFloatType
-    cascadeTarget.setSize(...resolution)
-  }
-  rtMaterial.defines.NUM_CASCADES = '' + NUM_CASCADES
-  rtMaterial.dispose()
-}
-onresize()
-
-const scene = new THREE.Scene()
-
-gltf.scene.add(new THREE.AmbientLight(undefined, Math.PI))
-scene.add(gltf.scene)
-
-gltf.scene.traverse((node) => {
-  if (node.material) {
     node.material = new THREE.RawShaderMaterial({
       glslVersion: '300 es',
       defines: {
@@ -809,10 +765,45 @@ gltf.scene.traverse((node) => {
     })
   }
 })
+const mergedGeometry = mergeGeometries(geometries)
+
+const bvh = new MeshBVH(mergedGeometry, { maxLeafTris: 1, strategy: SAH })
+rtMaterial.uniforms.bvh.value.updateFrom(bvh)
+rtMaterial.uniforms.normalAttribute.value.updateFrom(mergedGeometry.attributes.normal)
+rtMaterial.uniforms.uvAttribute.value.updateFrom(mergedGeometry.attributes.uv)
+rtMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
+
+const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, samples: 8 })
+gBufferTarget.depthTexture = new THREE.DepthTexture(0, 0)
+gBufferTarget.depthTexture.type = THREE.FloatType
+
+let NUM_CASCADES = 0
+const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
+
+onresize = () => {
+  const w = Math.pow(2, Math.floor(Math.log2(innerWidth)))
+  const h = Math.pow(2, Math.floor(Math.log2(innerHeight)))
+
+  renderer.setSize(w, h)
+  renderer.setPixelRatio(1)
+  renderer.getDrawingBufferSize(resolution)
+  gBufferTarget.setSize(...resolution)
+  camera.aspect = w / h
+  camera.updateProjectionMatrix()
+
+  NUM_CASCADES = Math.ceil(Math.log(Math.max(...resolution), 4))
+  for (const cascadeTarget of cascadeTargets) {
+    cascadeTarget.texture.type = THREE.HalfFloatType
+    cascadeTarget.setSize(...resolution)
+  }
+  rtMaterial.defines.NUM_CASCADES = '' + NUM_CASCADES
+  rtMaterial.dispose()
+}
+onresize()
 
 renderer.setAnimationLoop(() => {
   renderer.setRenderTarget(gBufferTarget)
-  renderer.render(scene, camera)
+  renderer.render(gltf.scene, camera)
 
   rtMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture
   for (let i = NUM_CASCADES - 1; i >= 0; i--) {
