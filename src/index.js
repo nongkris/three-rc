@@ -421,12 +421,11 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
     void main() {
       vec3 albedo = sRGBTransferOETF(texture(albedoTexture, vUv)).rgb;
-      vec3 normal = normalize(texture(normalTexture, vUv).rgb * 2.0 - 1.0);
+      vec4 packedNormal = texture(normalTexture, vUv);
+      vec3 normal = normalize(packedNormal.rgb * 2.0 - 1.0);
+      bool isEmissive = packedNormal.a > 0.0;
 
       float currentDepth = linearizeDepth(texture(depthTexture, vUv).r);
-
-      bool isEmissive = albedo.r > 0.9 && albedo.g > 0.9 && albedo.b > 0.9;
-      // bool isEmissive = false;
 
       vec2 probeGridSize = vec2(resolution.x * 0.25, resolution.y * 0.25);
       vec2 probeCoord = vUv * probeGridSize - 0.5;
@@ -585,6 +584,7 @@ gltf.scene.traverse((node) => {
         USE_NORMAL_MAP: node.material.normalMap !== null ? '1' : '0',
       },
       uniforms: {
+        isEmissive: { value: isEmissive },
         color: { value: node.material.color },
         opacity: { value: node.material.opacity },
         alphaTest: { value: node.material.alphaTest },
@@ -618,6 +618,7 @@ gltf.scene.traverse((node) => {
         precision mediump float;
         precision mediump sampler2D;
 
+        uniform bool isEmissive;
         uniform vec3 color;
         uniform float opacity;
         uniform float alphaTest;
@@ -655,7 +656,7 @@ gltf.scene.traverse((node) => {
           normal = (viewMatrixInverse * vec4(normal, 0)).xyz;
 
           gDiffuse = diffuse;
-          gNormal = vec4(normal * 0.5 + 0.5, 1);
+          gNormal = vec4(normal * 0.5 + 0.5, isEmissive ? 1 : 0);
         }
       `,
       alphaToCoverage: node.material.alphaTest > 0,
