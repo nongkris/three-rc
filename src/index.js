@@ -78,11 +78,182 @@ gltfLoader.setDRACOLoader(dracoLoader)
 
 const gltf = await gltfLoader.loadAsync('sponza.glb')
 
+let geometryId = 0
+
+const cube = new THREE.Mesh(
+  new THREE.BoxGeometry(),
+  new THREE.MeshStandardMaterial({ emissive: new THREE.Color(0xffffff), emissiveIntensity: 1 }),
+)
+cube.position.y = 0.5
+gltf.scene.add(cube)
+
+const _defaultEmissive = new THREE.Color(0x000000)
+
+const geometries = []
+const materials = []
+gltf.scene.updateMatrixWorld()
+gltf.scene.traverse((node) => {
+  if (node.isMesh) {
+    const geometry = node.geometry.clone()
+    geometry.setAttribute('id', new THREE.BufferAttribute(new Uint32Array(geometry.index.count).fill(geometryId++), 1))
+    geometry.applyMatrix4(node.matrixWorld)
+    geometries.push(geometry)
+
+    const isEmissive =
+      node.material.emissive.r > 0 &&
+      node.material.emissive.g > 0 &&
+      node.material.emissive.b > 0 &&
+      node.material.emissiveIntensity > 0
+
+    materials.push({
+      isEmissive,
+      // emissiveIntensity: node.material.emissiveIntensity ?? 0,
+      // emissive: node.material.emissive ?? _defaultEmissive,
+    })
+
+    node.material = new THREE.RawShaderMaterial({
+      glslVersion: '300 es',
+      defines: {
+        USE_MAP: node.material.map !== null ? '1' : '0',
+        USE_NORMAL_MAP: node.material.normalMap !== null ? '1' : '0',
+      },
+      uniforms: {
+        isEmissive: { value: isEmissive },
+        color: { value: node.material.color },
+        opacity: { value: node.material.opacity },
+        alphaTest: { value: node.material.alphaTest },
+        map: { value: node.material.map },
+        normalMap: { value: node.material.normalMap },
+        viewMatrixInverse: { value: camera.matrixWorld },
+      },
+      vertexShader: /* glsl */ `
+        uniform mat4 projectionMatrix;
+        uniform mat4 modelViewMatrix;
+        uniform mat3 normalMatrix;
+
+        in vec2 uv;
+        in vec3 normal;
+        in vec4 tangent;
+        in vec3 position;
+        out vec2 vUv;
+        out vec3 vNormal;
+        out vec3 vTangent;
+        out vec3 vBitangent;
+
+        void main() {
+          vUv = uv;
+          vNormal = normalize(normalMatrix * normal);
+          vTangent = normalize((modelViewMatrix * vec4(tangent.xyz, 0)).xyz);
+          vBitangent = normalize(cross(vNormal, vTangent) * tangent.w);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision mediump float;
+        precision mediump sampler2D;
+
+        uniform bool isEmissive;
+        uniform vec3 color;
+        uniform float opacity;
+        uniform float alphaTest;
+        uniform sampler2D map;
+        uniform sampler2D normalMap;
+        uniform mat4 viewMatrixInverse;
+
+        in vec2 vUv;
+        in vec3 vNormal;
+        in vec3 vTangent;
+        in vec3 vBitangent;
+        layout(location = 0) out vec4 gDiffuse;
+        layout(location = 1) out vec4 gNormal;
+
+        void main() {
+          vec4 diffuse = vec4(color, opacity);
+          #if USE_MAP
+            diffuse *= texture(map, vUv);
+
+            #ifdef ALPHA_TO_COVERAGE
+              diffuse.a = smoothstep(alphaTest, alphaTest + fwidth(diffuse.a), diffuse.a);
+              if (diffuse.a == 0.0) discard;
+            #else
+              if (diffuse.a < alphaTest) discard;
+            #endif
+          #endif
+
+          vec3 normal = normalize(vNormal);
+          #if USE_NORMAL_MAP
+            mat3 TBN = mat3(normalize(vTangent), normalize(vBitangent), normal);
+            normal = texture(normalMap, vUv).rgb * 2.0 - 1.0;
+            normal = normalize(TBN * normal);
+          #endif
+          normal *= gl_FrontFacing ? 1.0 : - 1.0;
+          normal = (viewMatrixInverse * vec4(normal, 0)).xyz;
+
+          gDiffuse = diffuse;
+          gNormal = vec4(normal * 0.5 + 0.5, isEmissive ? 1 : 0);
+        }
+      `,
+      alphaToCoverage: node.material.alphaTest > 0,
+      transparent: node.material.opacity < 1,
+      depthWrite: node.material.opacity >= 1,
+      side: THREE.DoubleSide,
+    })
+  }
+})
+
+const hizMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    depthTexture: { value: null },
+    cascadeLevel: { value: 0 },
+  },
+  vertexShader: /* glsl */ `
+    out vec2 vUv;
+
+    void main() {
+      vUv = vec2(gl_VertexID << 1 & 2, gl_VertexID & 2);
+      gl_Position = vec4(vUv * 2.0 - 1.0, 0, 1);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D depthTexture;
+    uniform int cascadeLevel;
+
+    in vec2 vUv;
+
+    void main() {
+      vec2 a = texture(depthTexture, vUv).rg;
+      vec2 b = textureOffset(depthTexture, vUv, ivec2(1, 0)).rg;
+      vec2 c = textureOffset(depthTexture, vUv, ivec2(0, 1)).rg;
+      vec2 d = textureOffset(depthTexture, vUv, ivec2(1, 1)).rg;
+
+      if (cascadeLevel == 0) {
+        gl_FragColor = vec4(
+          min(min(a.r, b.r), min(c.r, d.r)),
+          max(max(a.r, b.r), max(c.r, d.r)),
+          0,
+          1
+        );
+      } else {
+        gl_FragColor = vec4(
+          min(min(a.r, b.r), min(c.r, d.r)),
+          max(max(a.g, b.g), max(c.g, d.g)),
+          0,
+          1
+        );
+      }
+    }
+  `,
+})
+
+const hizPass = new THREE.Mesh(undefined, hizMaterial)
+hizPass.geometry.setDrawRange(0, 3)
+hizPass.frustumCulled = false
+
 const resolution = new THREE.Vector2()
 
 const rtMaterial = new THREE.ShaderMaterial({
   defines: {
-    DEPTH: '0',
+    DEPTH: '' + geometries.length,
     NUM_CASCADES: '0',
   },
   uniforms: {
@@ -94,7 +265,7 @@ const rtMaterial = new THREE.ShaderMaterial({
     depthTexture: { value: null },
     bvh: { value: new MeshBVHUniformStruct() },
     idAttribute: { value: new UIntVertexAttributeTexture() },
-    materials: { value: [] },
+    materials: { value: materials },
     viewMatrixInverse: { value: camera.matrixWorld },
     doAccumulation: { value: false },
     accumulationTexture: { value: null },
@@ -267,7 +438,7 @@ const rtMaterial = new THREE.ShaderMaterial({
       for (int i = 0; i < 4; i++) {
         probeCoords[i] = clamp(upperProbeBase + probeOffsets[i], ivec2(0), ivec2(upperProbeGridSize - 1));
         probeUVs[i] = (vec2(probeCoords[i]) + 0.5) / vec2(upperProbeGridSize);
-        upperProbeDepths[i] = linearizeDepth(texture(depthTexture, probeUVs[i]).r);
+        upperProbeDepths[i] = linearizeDepth(textureLod(depthTexture, probeUVs[i], 0.0).r);
         probeWorldPos[i] = getWorldPosition(probeUVs[i], upperProbeDepths[i]);
       }
 
@@ -309,7 +480,7 @@ const rtMaterial = new THREE.ShaderMaterial({
       ivec2 probeGridSize = (ivec2(resolution) + tileSize - 1) / tileSize;
 
       vec2 probeUV = (vec2(pixel % probeGridSize) + 0.5) / vec2(probeGridSize);
-      float probeDepth = linearizeDepth(texture(depthTexture, probeUV).r);
+      float probeDepth = linearizeDepth(textureLod(depthTexture, probeUV, 0.0).r);
       vec3 worldPos = getWorldPosition(probeUV, probeDepth);
 
       vec2 rayUV = (vec2(pixel / probeGridSize) + 0.5) / float(raysPerDim);
@@ -368,6 +539,11 @@ const rtPass = new THREE.Mesh(undefined, rtMaterial)
 rtPass.geometry.setDrawRange(0, 3)
 rtPass.frustumCulled = false
 
+const mergedGeometry = mergeGeometries(geometries)
+const bvh = new MeshBVH(mergedGeometry, { maxLeafTris: 1, strategy: SAH })
+rtMaterial.uniforms.bvh.value.updateFrom(bvh)
+rtMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
+
 const gatherMaterial = new THREE.ShaderMaterial({
   uniforms: {
     radianceTexture: { value: null },
@@ -375,7 +551,6 @@ const gatherMaterial = new THREE.ShaderMaterial({
     depthTexture: { value: null },
     normalTexture: { value: null },
     resolution: { value: resolution },
-    viewMatrixInverse: { value: camera.matrixWorld },
   },
   vertexShader: /* glsl */ `
     out vec2 vUv;
@@ -391,7 +566,6 @@ const gatherMaterial = new THREE.ShaderMaterial({
     uniform sampler2D albedoTexture;
     uniform sampler2D depthTexture;
     uniform sampler2D normalTexture;
-    uniform mat4 viewMatrixInverse;
     uniform vec2 resolution;
     in vec2 vUv;
 
@@ -425,7 +599,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
       vec3 normal = normalize(packedNormal.rgb * 2.0 - 1.0);
       bool isEmissive = packedNormal.a > 0.0;
 
-      float currentDepth = linearizeDepth(texture(depthTexture, vUv).r);
+      float currentDepth = linearizeDepth(textureLod(depthTexture, vUv, 0.0).r);
 
       vec2 probeGridSize = vec2(resolution.x * 0.25, resolution.y * 0.25);
       vec2 probeCoord = vUv * probeGridSize - 0.5;
@@ -441,7 +615,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
       for (int i = 0; i < 4; i++) {
         probeCoords[i] = clamp(ivec2(probeBase) + probeOffsets[i], ivec2(0.0), ivec2(probeGridSize) - 1);
         probeUVs[i] = (vec2(probeCoords[i]) + 0.5) / probeGridSize;
-        probeDepths[i] = linearizeDepth(texture(depthTexture, probeUVs[i]).r);
+        probeDepths[i] = linearizeDepth(textureLod(depthTexture, probeUVs[i], 0.0).r);
       }
 
       vec4 bilinearWeights = vec4(
@@ -545,134 +719,6 @@ const blitPass = new THREE.Mesh(undefined, blitMaterial)
 blitPass.geometry.setDrawRange(0, 3)
 blitPass.frustumCulled = false
 
-let geometryId = 0
-
-const cube = new THREE.Mesh(
-  new THREE.BoxGeometry(),
-  new THREE.MeshStandardMaterial({ emissive: new THREE.Color(0xffffff), emissiveIntensity: 1 }),
-)
-cube.position.y = 0.5
-gltf.scene.add(cube)
-
-const _defaultEmissive = new THREE.Color(0x000000)
-
-const geometries = []
-gltf.scene.updateMatrixWorld()
-gltf.scene.traverse((node) => {
-  if (node.isMesh) {
-    const geometry = node.geometry.clone()
-    geometry.setAttribute('id', new THREE.BufferAttribute(new Uint32Array(geometry.index.count).fill(geometryId++), 1))
-    geometry.applyMatrix4(node.matrixWorld)
-    geometries.push(geometry)
-
-    const isEmissive =
-      node.material.emissive.r > 0 &&
-      node.material.emissive.g > 0 &&
-      node.material.emissive.b > 0 &&
-      node.material.emissiveIntensity > 0
-
-    rtMaterial.uniforms.materials.value.push({
-      isEmissive,
-      // emissiveIntensity: node.material.emissiveIntensity ?? 0,
-      // emissive: node.material.emissive ?? _defaultEmissive,
-    })
-
-    node.material = new THREE.RawShaderMaterial({
-      glslVersion: '300 es',
-      defines: {
-        USE_MAP: node.material.map !== null ? '1' : '0',
-        USE_NORMAL_MAP: node.material.normalMap !== null ? '1' : '0',
-      },
-      uniforms: {
-        isEmissive: { value: isEmissive },
-        color: { value: node.material.color },
-        opacity: { value: node.material.opacity },
-        alphaTest: { value: node.material.alphaTest },
-        map: { value: node.material.map },
-        normalMap: { value: node.material.normalMap },
-        viewMatrixInverse: { value: camera.matrixWorld },
-      },
-      vertexShader: /* glsl */ `
-        uniform mat4 projectionMatrix;
-        uniform mat4 modelViewMatrix;
-        uniform mat3 normalMatrix;
-
-        in vec2 uv;
-        in vec3 normal;
-        in vec4 tangent;
-        in vec3 position;
-        out vec2 vUv;
-        out vec3 vNormal;
-        out vec3 vTangent;
-        out vec3 vBitangent;
-
-        void main() {
-          vUv = uv;
-          vNormal = normalize(normalMatrix * normal);
-          vTangent = normalize((modelViewMatrix * vec4(tangent.xyz, 0)).xyz);
-          vBitangent = normalize(cross(vNormal, vTangent) * tangent.w);
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1);
-        }
-      `,
-      fragmentShader: /* glsl */ `
-        precision mediump float;
-        precision mediump sampler2D;
-
-        uniform bool isEmissive;
-        uniform vec3 color;
-        uniform float opacity;
-        uniform float alphaTest;
-        uniform sampler2D map;
-        uniform sampler2D normalMap;
-        uniform mat4 viewMatrixInverse;
-
-        in vec2 vUv;
-        in vec3 vNormal;
-        in vec3 vTangent;
-        in vec3 vBitangent;
-        layout(location = 0) out vec4 gDiffuse;
-        layout(location = 1) out vec4 gNormal;
-
-        void main() {
-          vec4 diffuse = vec4(color, opacity);
-          #if USE_MAP
-            diffuse *= texture(map, vUv);
-
-            #ifdef ALPHA_TO_COVERAGE
-              diffuse.a = smoothstep(alphaTest, alphaTest + fwidth(diffuse.a), diffuse.a);
-              if (diffuse.a == 0.0) discard;
-            #else
-              if (diffuse.a < alphaTest) discard;
-            #endif
-          #endif
-
-          vec3 normal = normalize(vNormal);
-          #if USE_NORMAL_MAP
-            mat3 TBN = mat3(normalize(vTangent), normalize(vBitangent), normal);
-            normal = texture(normalMap, vUv).rgb * 2.0 - 1.0;
-            normal = normalize(TBN * normal);
-          #endif
-          normal *= gl_FrontFacing ? 1.0 : - 1.0;
-          normal = (viewMatrixInverse * vec4(normal, 0)).xyz;
-
-          gDiffuse = diffuse;
-          gNormal = vec4(normal * 0.5 + 0.5, isEmissive ? 1 : 0);
-        }
-      `,
-      alphaToCoverage: node.material.alphaTest > 0,
-      transparent: node.material.opacity < 1,
-      depthWrite: node.material.opacity >= 1,
-      side: THREE.DoubleSide,
-    })
-  }
-})
-const mergedGeometry = mergeGeometries(geometries)
-
-const bvh = new MeshBVH(mergedGeometry, { maxLeafTris: 1, strategy: SAH })
-rtMaterial.uniforms.bvh.value.updateFrom(bvh)
-rtMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
-rtMaterial.defines.DEPTH = '' + geometries.length
-
 const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, samples: 8 })
 gBufferTarget.depthTexture = new THREE.DepthTexture(0, 0)
 gBufferTarget.depthTexture.type = THREE.FloatType
@@ -683,17 +729,34 @@ blitTarget.texture.type = THREE.HalfFloatType
 let NUM_CASCADES = 0
 const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
 
+const hizTarget = new THREE.WebGLRenderTarget()
+hizTarget.texture.type = THREE.FloatType
+hizTarget.texture.format = THREE.RGFormat
+hizTarget.texture.minFilter = THREE.NearestMipMapNearestFilter
+hizTarget.texture.magFilter = THREE.NearestFilter
+hizTarget.texture.generateMipmaps = true
+
+/** @type WebGL2RenderingContext */
+const gl = renderer.getContext()
+/** @type WebGLTexture */
+let hizTexture = null
+/** @type WebGLFramebuffer */
+let hizFramebuffer = null
+
 onresize = () => {
-  const dpr = Math.min(2, Math.max(1, devicePixelRatio))
+  // const dpr = Math.min(2, Math.max(1, devicePixelRatio))
+  const dpr = 1
 
   renderer.setSize(innerWidth, innerHeight)
   renderer.setPixelRatio(dpr)
-  renderer.getDrawingBufferSize(blitMaterial.uniforms.targetResolution.value)
 
+  // Use POT for internal resolution for ANGLE/D3Dx
+  // https://bugs.chromium.org/p/chromium/issues/detail?id=1383129
   const w = Math.pow(2, Math.ceil(Math.log2(innerWidth)))
   const h = Math.pow(2, Math.ceil(Math.log2(innerHeight)))
 
   resolution.set(Math.floor(w * dpr), Math.floor(h * dpr))
+  hizTarget.setSize(...resolution)
   gBufferTarget.setSize(...resolution)
   blitTarget.setSize(...resolution)
   camera.aspect = w / h
@@ -706,6 +769,26 @@ onresize = () => {
   }
   rtMaterial.defines.NUM_CASCADES = '' + NUM_CASCADES
   rtMaterial.dispose()
+
+  if (hizTexture) gl.deleteTexture(hizTexture)
+  hizTexture = gl.createTexture()
+  gl.bindTexture(gl.TEXTURE_2D, hizTexture)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_NEAREST)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+  gl.texStorage2D(gl.TEXTURE_2D, NUM_CASCADES, gl.RG32F, resolution.width, resolution.height)
+
+  if (hizFramebuffer) gl.deleteFramebuffer(hizFramebuffer)
+  hizFramebuffer = gl.createFramebuffer()
+  gl.bindFramebuffer(gl.FRAMEBUFFER, hizFramebuffer)
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hizTexture, 0)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+  renderer.properties.get(hizTarget.texture).__webglTexture = hizTexture
+  renderer.properties.get(hizTarget).__hasExternalTextures = true
+  renderer.properties.get(hizTarget).__autoAllocateDepthBuffer = false
+  renderer.properties.get(hizTarget).__webglFramebuffer = hizFramebuffer
+  renderer.properties.get(hizTarget).__useDefaultFramebuffer = false
 }
 onresize()
 
@@ -730,7 +813,33 @@ renderer.setAnimationLoop(() => {
   renderer.setRenderTarget(gBufferTarget)
   renderer.render(gltf.scene, camera)
 
-  rtMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture
+  // Copy initial depth
+  renderer.setRenderTarget(hizTarget)
+  blitMaterial.uniforms.targetResolution.value.copy(resolution)
+  blitMaterial.uniforms.tMap.value = gBufferTarget.depthTexture
+  blitMaterial.dithering = false
+  renderer.render(blitPass, camera)
+
+  // Build Hi-Z
+  for (let cascadeLevel = 1; cascadeLevel < NUM_CASCADES - 1; cascadeLevel++) {
+    gl.bindTexture(gl.TEXTURE_2D, hizTexture)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, cascadeLevel - 1)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, cascadeLevel - 1)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hizTexture, cascadeLevel)
+
+    // Downsample previous level
+    renderer.setViewport(0, 0, resolution.width >> cascadeLevel, resolution.height >> cascadeLevel)
+    hizMaterial.uniforms.cascadeLevel.value = cascadeLevel
+    renderer.render(hizPass, camera)
+  }
+  renderer.setViewport(0, 0, resolution.width, resolution.height)
+
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hizTexture, 0)
+  gl.bindTexture(gl.TEXTURE_2D, hizTexture)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, NUM_CASCADES)
+
+  rtMaterial.uniforms.depthTexture.value = hizTarget.texture
   for (let i = NUM_CASCADES - 1; i >= 0; i--) {
     const [read, write] = cascadeTargets.reverse()
     renderer.setRenderTarget(write)
@@ -742,11 +851,13 @@ renderer.setAnimationLoop(() => {
   renderer.setRenderTarget(blitTarget)
   gatherMaterial.uniforms.albedoTexture.value = gBufferTarget.textures[0]
   gatherMaterial.uniforms.normalTexture.value = gBufferTarget.textures[1]
-  gatherMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture
+  gatherMaterial.uniforms.depthTexture.value = hizTarget.texture
   gatherMaterial.uniforms.radianceTexture.value = cascadeTargets[1].texture
   renderer.render(gatherPass, camera)
 
   renderer.setRenderTarget(null)
+  renderer.getDrawingBufferSize(blitMaterial.uniforms.targetResolution.value)
   blitMaterial.uniforms.tMap.value = blitTarget.texture
+  blitMaterial.dithering = true
   renderer.render(blitPass, camera)
 })
