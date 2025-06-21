@@ -111,6 +111,7 @@ gltf.scene.traverse((node) => {
       // emissive: node.material.emissive ?? _defaultEmissive,
     })
 
+    node.material.metalness = 0
     node.material = new THREE.RawShaderMaterial({
       glslVersion: '300 es',
       defines: {
@@ -125,6 +126,10 @@ gltf.scene.traverse((node) => {
         map: { value: node.material.map },
         normalMap: { value: node.material.normalMap },
         viewMatrixInverse: { value: camera.matrixWorld },
+        roughness: { value: node.material.roughness },
+        metalness: { value: node.material.metalness },
+        anisotropy: { value: node.material.anisotropy ?? 0 },
+        ior: { value: node.material.ior ?? 1.5 }, // f0 0.04
       },
       vertexShader: /* glsl */ `
         uniform mat4 projectionMatrix;
@@ -159,6 +164,10 @@ gltf.scene.traverse((node) => {
         uniform sampler2D map;
         uniform sampler2D normalMap;
         uniform mat4 viewMatrixInverse;
+        uniform float roughness;
+        uniform float metalness;
+        uniform float anisotropy;
+        uniform float ior;
 
         in vec2 vUv;
         in vec3 vNormal;
@@ -166,6 +175,7 @@ gltf.scene.traverse((node) => {
         in vec3 vBitangent;
         layout(location = 0) out vec4 gDiffuse;
         layout(location = 1) out vec4 gNormal;
+        layout(location = 2) out vec4 gParams;
 
         void main() {
           vec4 diffuse = vec4(color, opacity);
@@ -191,6 +201,7 @@ gltf.scene.traverse((node) => {
 
           gDiffuse = diffuse;
           gNormal = vec4(normal * 0.5 + 0.5, isEmissive ? 1 : 0);
+          gParams = vec4(roughness, metalness, anisotropy, ior);
         }
       `,
       alphaToCoverage: node.material.alphaTest > 0,
@@ -550,7 +561,9 @@ const gatherMaterial = new THREE.ShaderMaterial({
     albedoTexture: { value: null },
     depthTexture: { value: null },
     normalTexture: { value: null },
+    paramsTexture: { value: null },
     resolution: { value: resolution },
+    viewMatrixInverse: { value: camera.matrixWorld },
   },
   vertexShader: /* glsl */ `
     out vec2 vUv;
@@ -562,19 +575,31 @@ const gatherMaterial = new THREE.ShaderMaterial({
   `,
   fragmentShader: /* glsl */ `
     uniform mat4 projectionMatrix;
+    uniform mat4 viewMatrixInverse;
     uniform sampler2D radianceTexture;
     uniform sampler2D albedoTexture;
     uniform sampler2D depthTexture;
     uniform sampler2D normalTexture;
+    uniform sampler2D paramsTexture;
     uniform vec2 resolution;
     in vec2 vUv;
 
+    // https://twitter.com/SebAaltonen/status/1772577195338113454
     // https://twitter.com/SebAaltonen/status/1772577195338113454
     float linearizeDepth(float depth) {
       #ifndef USE_REVERSEDEPTHBUF
         depth = depth * 2.0 - 1.0;
       #endif
       return -projectionMatrix[3][2] / (projectionMatrix[2][2] + depth);
+    }
+    vec3 getViewPosition(vec2 uv, float viewZ) {
+      vec2 halfTanFov = 1.0 / vec2(projectionMatrix[0][0], projectionMatrix[1][1]);
+      return vec3(-halfTanFov * (uv * 2.0 - 1.0) * viewZ, viewZ);
+    }
+    vec3 getWorldPosition(vec2 uv, float viewZ) {
+      const float depthBias = 0.98;
+      vec3 viewPosition = getViewPosition(uv, viewZ);
+      return (viewMatrixInverse * vec4(viewPosition * depthBias, 1)).xyz;
     }
 
     // https://jcgt.org/published/0003/02/01/paper.pdf
@@ -642,11 +667,33 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
       const int probeTileSize = 4;
 
+      // Unpack physical parameters for specular
+      vec4 params = texture(paramsTexture, vUv);
+      float roughness = params.r;
+      float metalness = params.g;
+      float anisotropy = params.b;
+      float ior = params.a;
+
+      // Dielectric f0 (typically ~0.04)
+      float f0 = pow(ior - 1.0, 2.0) / pow(ior + 1.0, 2.0);
+
+      vec3 diffuse = vec3(0);
+      vec3 specular = vec3(0);
+
+      vec3 cameraPosition = viewMatrixInverse[3].xyz;
+      vec3 worldPos = getWorldPosition(vUv, currentDepth);
+      vec3 V = normalize(cameraPosition - worldPos);
+      vec3 R = reflect(-V, normal);
+      float exponent = mix(128.0, 1.0, roughness * roughness);
+
       vec4 probeRadiance[4];
 
       for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
-        vec4 radianceSum = vec4(0.0);
-        float totalWeight = 0.0;
+        vec3 radianceSum = vec3(0);
+        float radianceWeight = 0.0;
+
+        vec3 specularSum = vec3(0);
+        float specularWeight = 0.0;
 
         for (int directionIndex = 0; directionIndex < (probeTileSize * probeTileSize); directionIndex++) {
           ivec2 dirXY = ivec2(directionIndex % probeTileSize, directionIndex / probeTileSize);
@@ -655,24 +702,35 @@ const gatherMaterial = new THREE.ShaderMaterial({
           vec3 direction = octDecode(dirUV);
           float cosTheta = max(0.0, dot(normal, direction));
 
+          float weight = max(0.0, dot(R, direction));
+          weight = pow(weight, exponent); // sharper with lower roughness
+
           if (isEmissive) {
-            radianceSum += vec4(albedo, 1) * cosTheta;
+            radianceSum += albedo * cosTheta;
+            specularSum += albedo * weight;
           } else {
             ivec2 sampleCoord = dirXY * ivec2(probeGridSize) + probeCoords[probeIdx];
             vec2 sampleUV = (vec2(sampleCoord) + 0.5) / vec2(probeGridSize * float(probeTileSize));
 
             vec4 smpl = texture(radianceTexture, sampleUV);
-            radianceSum += smpl * cosTheta;
+            radianceSum += smpl.rgb * cosTheta;
+            specularSum += smpl.rgb * weight;
           }
 
-          totalWeight += cosTheta;
+          radianceWeight += cosTheta;
+          specularWeight += weight;
         }
 
-        probeRadiance[probeIdx] = (totalWeight > 0.0001) ? (radianceSum / totalWeight) : vec4(0.0);
+        if (radianceWeight > 0.0001) diffuse += (radianceSum / radianceWeight) * w[probeIdx];
+        if (specularWeight > 0.0001) specular += (specularSum / specularWeight) * w[probeIdx];
       }
 
-      vec4 finalRadiance = probeRadiance[0] * w.x + probeRadiance[1] * w.y + probeRadiance[2] * w.z + probeRadiance[3] * w.w;
-      gl_FragColor = vec4(albedo * vec3(finalRadiance.rgb), 1);
+      vec3 F0 = mix(vec3(f0), albedo, metalness);
+      vec3 F = F0 + (1.0 - F0) * pow(1.0 - max(dot(R, V), 0.0), 5.0);
+      specular *= F;
+
+      vec3 radiance = diffuse * (1.0 - metalness) + specular;
+      gl_FragColor = vec4(albedo * radiance, 1);
     }
   `,
 })
@@ -719,7 +777,7 @@ const blitPass = new THREE.Mesh(undefined, blitMaterial)
 blitPass.geometry.setDrawRange(0, 3)
 blitPass.frustumCulled = false
 
-const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, samples: 8 })
+const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 3, samples: 8 })
 gBufferTarget.depthTexture = new THREE.DepthTexture(0, 0)
 gBufferTarget.depthTexture.type = THREE.FloatType
 
@@ -799,17 +857,18 @@ controls.addEventListener('start', () => (isMoving = true))
 controls.addEventListener('end', () => (isMoving = false))
 
 renderer.setAnimationLoop(() => {
-  rtMaterial.uniforms.accumulationTexture.value = blitTarget.texture
-  if (isMoving) {
-    frame = -1
-    rtMaterial.uniforms.doAccumulation.value = false
-  } else {
-    frame++
-    if (frame == 1) blitTarget.dispose() // clear
-    if (frame > 0) {
-      rtMaterial.uniforms.doAccumulation.value = true
-    }
-  }
+  // TODO: fix -- blitTarget now contains integrated diffuse + specular; store diffuse separately for accumulation
+  // rtMaterial.uniforms.accumulationTexture.value = blitTarget.texture
+  // if (isMoving) {
+  //   frame = -1
+  //   rtMaterial.uniforms.doAccumulation.value = false
+  // } else {
+  //   frame++
+  //   if (frame == 1) blitTarget.dispose() // clear
+  //   if (frame > 0) {
+  //     rtMaterial.uniforms.doAccumulation.value = true
+  //   }
+  // }
   renderer.setRenderTarget(gBufferTarget)
   renderer.render(gltf.scene, camera)
 
@@ -851,6 +910,7 @@ renderer.setAnimationLoop(() => {
   renderer.setRenderTarget(blitTarget)
   gatherMaterial.uniforms.albedoTexture.value = gBufferTarget.textures[0]
   gatherMaterial.uniforms.normalTexture.value = gBufferTarget.textures[1]
+  gatherMaterial.uniforms.paramsTexture.value = gBufferTarget.textures[2]
   gatherMaterial.uniforms.depthTexture.value = hizTarget.texture
   gatherMaterial.uniforms.radianceTexture.value = cascadeTargets[1].texture
   renderer.render(gatherPass, camera)
