@@ -430,72 +430,6 @@ const rtMaterial = new THREE.ShaderMaterial({
       return ratio;
     }
 
-    vec4 mergeUpperCascade(vec2 probeUV, vec3 rayDir, vec3 currentWorldPos) {
-      int upperTileSize = probeSpacing * (1 << (cascadeLevel + 1));
-      ivec2 upperProbeGridSize = (ivec2(resolution) + upperTileSize - 1) / upperTileSize;
-
-      vec2 octDir = octEncode(rayDir);
-
-      int raysPerDim = (1 << (cascadeLevel + 2));
-      vec2 dirCoord = octDir * float(raysPerDim);
-      ivec2 dirBase = ivec2(floor(dirCoord));
-      vec2 dirFrac = fract(dirCoord);
-
-      vec4 dirBilinearWeights = vec4(
-        (1.0 - dirFrac.x) * (1.0 - dirFrac.y),
-        dirFrac.x         * (1.0 - dirFrac.y),
-        (1.0 - dirFrac.x) * dirFrac.y,
-        dirFrac.x         * dirFrac.y
-      );
-
-      vec2 upperProbeCoord = probeUV * vec2(upperProbeGridSize) - 0.5;
-      ivec2 upperProbeBase = ivec2(floor(upperProbeCoord));
-      vec2 upperProbeFrac = fract(upperProbeCoord);
-      ivec2 probeOffsets[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
-
-      vec4 upperProbeDepths;
-      ivec2 probeCoords[4];
-      vec2 probeUVs[4];
-      vec3 probeWorldPos[4];
-
-      for (int i = 0; i < 4; i++) {
-        probeCoords[i] = clamp(upperProbeBase + probeOffsets[i], ivec2(0), ivec2(upperProbeGridSize - 1));
-        probeUVs[i] = (vec2(probeCoords[i]) + 0.5) / vec2(upperProbeGridSize);
-        upperProbeDepths[i] = linearizeDepth(textureLod(depthTexture, probeUVs[i], 0.0).r);
-        probeWorldPos[i] = getWorldPosition(probeUVs[i], upperProbeDepths[i]);
-      }
-
-      vec2 ratio3d = getBilinear3dRatioIter(probeWorldPos, currentWorldPos, upperProbeFrac, 4);
-      vec4 bilinearWeights = vec4(
-        (1.0 - ratio3d.x)  * (1.0 - ratio3d.y),
-        ratio3d.x          * (1.0 - ratio3d.y),
-        (1.0 - ratio3d.x)  * ratio3d.y,
-        ratio3d.x          * ratio3d.y
-      );
-
-      ivec2 dirOffsets[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
-
-      vec4 accumulatedRadiance = vec4(0.0);
-      for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
-        float probeWeight = bilinearWeights[probeIdx];
-        if (probeWeight <= 0.0001) continue;
-
-        vec4 probeRadiance = vec4(0.0);
-
-        for (int dirIdx = 0; dirIdx < 4; dirIdx++) {
-          ivec2 upperRayIndex = dirBase * 2 + dirOffsets[dirIdx];
-          ivec2 sampleTexel = upperRayIndex * upperProbeGridSize + probeCoords[probeIdx];
-          vec2 sampleUV = (vec2(sampleTexel) + 0.5) / resolution;
-          vec4 smpl = texture(cascadeTexture, sampleUV);
-          probeRadiance += smpl * dirBilinearWeights[dirIdx];
-        }
-
-        accumulatedRadiance += probeRadiance * probeWeight;
-      }
-
-      return accumulatedRadiance;
-    }
-
     const float PI = acos(-1.0);
 
     vec2 getIntervalScale(const int cascadeLevel) {
@@ -508,9 +442,29 @@ const rtMaterial = new THREE.ShaderMaterial({
     vec2 getIntervalRange(const int cascadeLevel) {
       // PI4 is the surface area of a unit sphere
       const float maxSolidAngle = 0.005;
-      const float raysPerDim0 = 16.0; // 4x4
-      const float optimalIntervalLength = maxSolidAngle * raysPerDim0 / (PI * 4.0);
+      const float raysPerDim0 = 4.0;
+      const float optimalIntervalLength = maxSolidAngle * (raysPerDim0 * raysPerDim0) / (PI * 4.0);
       return intervalLength * optimalIntervalLength * getIntervalScale(cascadeLevel);
+    }
+
+    vec4 getBilinearWeights(vec2 ratio) {
+      return vec4(
+        (1.0 - ratio.x) * (1.0 - ratio.y),
+        ratio.x * (1.0 - ratio.y),
+        (1.0 - ratio.x) * ratio.y,
+        ratio.x * ratio.y
+      );
+    }
+
+    void getBilinearSamples(vec2 baseCoord, out vec4 weights, out ivec2 baseIndex) {
+      vec2 ratio = fract(baseCoord);
+      weights = getBilinearWeights(ratio);
+      baseIndex = ivec2(floor(baseCoord));
+    }
+
+    ivec2 getBilinearOffset(int offsetIndex) {
+      const ivec2 offsets[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+      return offsets[offsetIndex];
     }
 
     void main() {
@@ -552,8 +506,50 @@ const rtMaterial = new THREE.ShaderMaterial({
 
       // Merge cascade N+1 -> cascade N
       if (cascadeLevel < NUM_CASCADES - 1) {
-        vec4 upperRadiance = mergeUpperCascade(probeUV, rayDir, worldPos);
+        // Cascade N+1 parameters
+        int upperTileSize = probeSpacing * (1 << (cascadeLevel + 1));
+        ivec2 upperProbeGridSize = (ivec2(resolution) + upperTileSize - 1) / upperTileSize;
 
+        // Bilinear direction samples
+        vec2 dirCoord = rayUV * float(raysPerDim);
+        vec4 dirWeights;
+        ivec2 dirBase;
+        getBilinearSamples(dirCoord, dirWeights, dirBase);
+
+        // Bilinear3D probe samples
+        vec2 upperProbeCoord = probeUV * vec2(upperProbeGridSize) - 0.5;
+        ivec2 upperProbeBase = ivec2(floor(upperProbeCoord));
+        vec2 upperProbeFrac = fract(upperProbeCoord);
+
+        ivec2 probeCoords[4];
+        vec3 probeWorldPos[4];
+
+        for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
+          probeCoords[probeIdx] = clamp(upperProbeBase + getBilinearOffset(probeIdx), ivec2(0), ivec2(upperProbeGridSize - 1));
+          vec2 probeUV = (vec2(probeCoords[probeIdx]) + 0.5) / vec2(upperProbeGridSize);
+          float probeDepth = linearizeDepth(textureLod(depthTexture, probeUV, 0.0).r);
+          probeWorldPos[probeIdx] = getWorldPosition(probeUV, probeDepth);
+        }
+
+        vec2 ratio3d = getBilinear3dRatioIter(probeWorldPos, worldPos, upperProbeFrac, 4);
+        vec4 bilinearWeights3d = getBilinearWeights(ratio3d);
+
+        // Merge 4 probes from cascade N+1
+        vec4 upperRadiance = vec4(0);
+        for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
+          float probeWeight = bilinearWeights3d[probeIdx];
+          if (probeWeight <= 0.0001) continue;
+
+          for (int dirIdx = 0; dirIdx < 4; dirIdx++) {
+            ivec2 upperRayIndex = dirBase * 2 + getBilinearOffset(dirIdx);
+            ivec2 sampleTexel = upperRayIndex * upperProbeGridSize + probeCoords[probeIdx];
+            vec2 sampleUV = (vec2(sampleTexel) + 0.5) / resolution;
+            vec4 smpl = texture(cascadeTexture, sampleUV);
+            upperRadiance += smpl * dirWeights[dirIdx] * probeWeight;
+          }
+        }
+
+        // Carry over occlusion on hit or full radiance on miss
         if (isHit) {
           radiance.a *= upperRadiance.a;
         } else {
@@ -638,6 +634,26 @@ const gatherMaterial = new THREE.ShaderMaterial({
       return normalize(n);
     }
 
+    vec4 getBilinearWeights(vec2 ratio) {
+      return vec4(
+        (1.0 - ratio.x) * (1.0 - ratio.y),
+        ratio.x * (1.0 - ratio.y),
+        (1.0 - ratio.x) * ratio.y,
+        ratio.x * ratio.y
+      );
+    }
+
+    void getBilinearSamples(vec2 baseCoord, out vec4 weights, out ivec2 baseIndex) {
+      vec2 ratio = fract(baseCoord);
+      weights = getBilinearWeights(ratio);
+      baseIndex = ivec2(floor(baseCoord));
+    }
+
+    ivec2 getBilinearOffset(int offsetIndex) {
+      const ivec2 offsets[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+      return offsets[offsetIndex];
+    }
+
     const float PI = acos(-1.0);
     const float Fd_Lambert = 1.0 / PI;
 
@@ -672,65 +688,44 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
       float currentDepth = linearizeDepth(textureLod(depthTexture, vUv, 0.0).r);
 
-      vec2 probeGridSize = vec2(resolution.x * 0.25, resolution.y * 0.25);
-      vec2 probeCoord = vUv * probeGridSize - 0.5;
+      // Bilinear samples
+      vec2 probeGridSize = resolution * 0.25;
+      vec2 probeCoord = vUv * (resolution * 0.25) - 0.5;
       ivec2 probeBase = ivec2(floor(probeCoord));
-      vec2 probeFrac = fract(probeCoord);
-      probeBase = clamp(probeBase, ivec2(0), ivec2(probeGridSize) - ivec2(2));
+      vec4 bilinearWeights;
+      getBilinearSamples(probeCoord, bilinearWeights, probeBase);
 
-      ivec2 probeOffsets[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
-      vec4 probeDepths;
-      ivec2 probeCoords[4];
-      vec2 probeUVs[4];
-
-      for (int i = 0; i < 4; i++) {
-        probeCoords[i] = clamp(ivec2(probeBase) + probeOffsets[i], ivec2(0.0), ivec2(probeGridSize) - 1);
-        probeUVs[i] = (vec2(probeCoords[i]) + 0.5) / probeGridSize;
-        probeDepths[i] = linearizeDepth(textureLod(depthTexture, probeUVs[i], 0.0).r);
-      }
-
-      vec4 bilinearWeights = vec4(
-        (1.0 - probeFrac.x)    * (1.0 - probeFrac.y),
-        probeFrac.x            * (1.0 - probeFrac.y),
-        (1.0 - probeFrac.x)    * probeFrac.y,
-        probeFrac.x            * probeFrac.y
-      );
-
-      float mind = min(min(probeDepths.x, probeDepths.y), min(probeDepths.z, probeDepths.w));
-      float maxd = max(max(probeDepths.x, probeDepths.y), max(probeDepths.z, probeDepths.w));
-      float diffd = maxd - mind;
-      float avg = dot(probeDepths, vec4(0.25));
-      bool d_edge = (diffd / avg) > 0.05;
-
-      vec4 w = bilinearWeights;
-      if (d_edge) {
-        vec4 dd = abs(probeDepths - vec4(currentDepth));
-        w *= vec4(1.0) / (dd + vec4(0.0001));
-      }
-
-      float wsum = w.x + w.y + w.z + w.w;
-      w /= wsum;
-
-      const int probeTileSize = 4;
-
+      // BRDF params
       float dielectricF0 = pow(ior - 1.0, 2.0) / pow(ior + 1.0, 2.0);
       vec3 F0 = mix(vec3(dielectricF0), albedo, metalness);
-
-      vec3 diffuse = vec3(0);
-      vec3 specular = vec3(0);
 
       vec3 N = normal;
       vec3 V = normalize(viewMatrixInverse[3].xyz - getWorldPosition(vUv, currentDepth));
       vec3 R = reflect(-V, N);
 
-      for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
-        vec3 accumulatedRadiance = vec3(0);
-        vec3 accumulatedSpecular = vec3(0);
-        float weight = 0.0;
+      // Gather probe lighting
+      vec3 diffuse = vec3(0);
+      vec3 specular = vec3(0);
 
+      for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
+        ivec2 probeCoord = clamp(ivec2(probeBase) + getBilinearOffset(probeIdx), ivec2(0), ivec2(probeGridSize) - 1);
+
+        vec3 accumulatedDiffuse = vec3(0);
+        vec3 accumulatedSpecular = vec3(0);
+        float cosineWeight = 0.0;
+
+        const int probeTileSize = 4;
         for (int directionIndex = 0; directionIndex < (probeTileSize * probeTileSize); directionIndex++) {
+          // Direction params
           ivec2 dirXY = ivec2(directionIndex % probeTileSize, directionIndex / probeTileSize);
           vec2 dirUV =  (vec2(dirXY) + 0.5) / float(probeTileSize);
+
+          // Sample emissivity in direction
+          ivec2 sampleCoord = dirXY * ivec2(probeGridSize) + probeCoord;
+          vec2 sampleUV = (vec2(sampleCoord) + 0.5) / vec2(probeGridSize * float(probeTileSize));
+          vec3 sampleColor = isEmissive ? albedo : texture(radianceTexture, sampleUV).rgb;
+
+          // Sample BRDF in probe direction
           vec3 L = octDecode(dirUV);
           vec3 H = normalize(V + L);
 
@@ -747,19 +742,17 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
           vec3 Fr = D * V_G * F;
 
-          ivec2 sampleCoord = dirXY * ivec2(probeGridSize) + probeCoords[probeIdx];
-          vec2 sampleUV = (vec2(sampleCoord) + 0.5) / vec2(probeGridSize * float(probeTileSize));
-          vec3 sampleColor = isEmissive ? albedo : texture(radianceTexture, sampleUV).rgb;
-
-          accumulatedRadiance += sampleColor * Fd_Lambert * NoL;
+          // Accumulate with cosine weighting, track diffuse separately for multi-bounce
+          accumulatedDiffuse += sampleColor * Fd_Lambert * NoL;
           accumulatedSpecular += sampleColor * Fr * NoL;
-          weight += NoL;
+          cosineWeight += NoL;
         }
 
-        diffuse += (accumulatedRadiance / weight) * w[probeIdx];
-        specular += (accumulatedSpecular / weight) * w[probeIdx];
+        diffuse += (accumulatedDiffuse / cosineWeight) * bilinearWeights[probeIdx];
+        specular += (accumulatedSpecular / cosineWeight) * bilinearWeights[probeIdx];
       }
 
+      // PI is used for artist friendly lighting
       vec3 finalColor = diffuse * albedo * (1.0 - metalness) + specular;
       gl_FragColor = vec4(finalColor * PI, 1);
       gDiffuse = vec4(diffuse * albedo * PI, 1);
