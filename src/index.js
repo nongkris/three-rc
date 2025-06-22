@@ -595,6 +595,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
     uniform sampler2D paramsTexture;
     uniform vec2 resolution;
     in vec2 vUv;
+    layout(location = 1) out vec4 gDiffuse;
 
     // https://twitter.com/SebAaltonen/status/1772577195338113454
     // https://twitter.com/SebAaltonen/status/1772577195338113454
@@ -754,6 +755,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
       vec3 finalColor = diffuse * albedo * (1.0 - metalness) + specular;
       gl_FragColor = vec4(finalColor * PI, 1);
+      gDiffuse = vec4(diffuse * albedo * PI, 1);
     }
   `,
 })
@@ -804,8 +806,7 @@ const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 3, samples: 8 }
 gBufferTarget.depthTexture = new THREE.DepthTexture(0, 0)
 gBufferTarget.depthTexture.type = THREE.FloatType
 
-const blitTarget = new THREE.WebGLRenderTarget()
-blitTarget.texture.type = THREE.HalfFloatType
+const compositeTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, type: THREE.HalfFloatType })
 
 let NUM_CASCADES = 0
 const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
@@ -839,7 +840,7 @@ onresize = () => {
   resolution.set(Math.floor(w * dpr), Math.floor(h * dpr))
   hizTarget.setSize(...resolution)
   gBufferTarget.setSize(...resolution)
-  blitTarget.setSize(...resolution)
+  compositeTarget.setSize(...resolution)
   camera.aspect = w / h
   camera.updateProjectionMatrix()
 
@@ -880,18 +881,17 @@ controls.addEventListener('start', () => (isMoving = true))
 controls.addEventListener('end', () => (isMoving = false))
 
 renderer.setAnimationLoop(() => {
-  // TODO: fix -- blitTarget now contains integrated diffuse + specular; store diffuse separately for accumulation
-  // rtMaterial.uniforms.accumulationTexture.value = blitTarget.texture
-  // if (isMoving) {
-  //   frame = -1
-  //   rtMaterial.uniforms.doAccumulation.value = false
-  // } else {
-  //   frame++
-  //   if (frame == 1) blitTarget.dispose() // clear
-  //   if (frame > 0) {
-  //     rtMaterial.uniforms.doAccumulation.value = true
-  //   }
-  // }
+  rtMaterial.uniforms.accumulationTexture.value = compositeTarget.textures[1]
+  if (isMoving) {
+    frame = -1
+    rtMaterial.uniforms.doAccumulation.value = false
+  } else {
+    frame++
+    if (frame == 1) compositeTarget.dispose() // clear
+    if (frame > 0) {
+      rtMaterial.uniforms.doAccumulation.value = true
+    }
+  }
   renderer.setRenderTarget(gBufferTarget)
   renderer.render(gltf.scene, camera)
 
@@ -930,7 +930,7 @@ renderer.setAnimationLoop(() => {
     renderer.render(rtPass, camera)
   }
 
-  renderer.setRenderTarget(blitTarget)
+  renderer.setRenderTarget(compositeTarget)
   gatherMaterial.uniforms.albedoTexture.value = gBufferTarget.textures[0]
   gatherMaterial.uniforms.normalTexture.value = gBufferTarget.textures[1]
   gatherMaterial.uniforms.paramsTexture.value = gBufferTarget.textures[2]
@@ -940,7 +940,7 @@ renderer.setAnimationLoop(() => {
 
   renderer.setRenderTarget(null)
   renderer.getDrawingBufferSize(blitMaterial.uniforms.targetResolution.value)
-  blitMaterial.uniforms.tMap.value = blitTarget.texture
+  blitMaterial.uniforms.tMap.value = compositeTarget.textures[0]
   blitMaterial.dithering = true
   renderer.render(blitPass, camera)
 })
