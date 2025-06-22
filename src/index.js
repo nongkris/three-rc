@@ -830,6 +830,7 @@ onresize = () => {
 
   renderer.setSize(innerWidth, innerHeight)
   renderer.setPixelRatio(dpr)
+  renderer.getDrawingBufferSize(blitMaterial.uniforms.targetResolution.value)
 
   // Use POT for internal resolution for ANGLE/D3Dx
   // https://bugs.chromium.org/p/chromium/issues/detail?id=1383129
@@ -896,12 +897,12 @@ renderer.setAnimationLoop(() => {
 
   // Copy initial depth
   renderer.setRenderTarget(hizTarget)
-  blitMaterial.uniforms.targetResolution.value.copy(resolution)
-  blitMaterial.uniforms.tMap.value = gBufferTarget.depthTexture
-  blitMaterial.dithering = false
-  renderer.render(blitPass, camera)
+  hizMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture
+  hizMaterial.uniforms.cascadeLevel.value = 0
+  renderer.render(hizPass, camera)
 
   // Build Hi-Z
+  hizMaterial.uniforms.depthTexture.value = hizTarget.texture
   for (let cascadeLevel = 1; cascadeLevel < NUM_CASCADES - 1; cascadeLevel++) {
     gl.bindTexture(gl.TEXTURE_2D, hizTexture)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, cascadeLevel - 1)
@@ -920,7 +921,7 @@ renderer.setAnimationLoop(() => {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, NUM_CASCADES)
 
-  rtMaterial.uniforms.depthTexture.value = hizTarget.texture
+  rtMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture
   for (let i = NUM_CASCADES - 1; i >= 0; i--) {
     const [read, write] = cascadeTargets.reverse()
     renderer.setRenderTarget(write)
@@ -933,13 +934,11 @@ renderer.setAnimationLoop(() => {
   gatherMaterial.uniforms.albedoTexture.value = gBufferTarget.textures[0]
   gatherMaterial.uniforms.normalTexture.value = gBufferTarget.textures[1]
   gatherMaterial.uniforms.paramsTexture.value = gBufferTarget.textures[2]
-  gatherMaterial.uniforms.depthTexture.value = hizTarget.texture
+  gatherMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture
   gatherMaterial.uniforms.radianceTexture.value = cascadeTargets[1].texture
   renderer.render(gatherPass, camera)
 
   renderer.setRenderTarget(null)
-  renderer.getDrawingBufferSize(blitMaterial.uniforms.targetResolution.value)
   blitMaterial.uniforms.tMap.value = compositeTarget.textures[0]
-  blitMaterial.dithering = true
   renderer.render(blitPass, camera)
 })
