@@ -375,10 +375,10 @@ const rtMaterial = new THREE.ShaderMaterial({
     vec2 octEncode(vec3 n) {
       vec2 p = n.xy * (1.0 / (abs(n.x) + abs(n.y) + abs(n.z)));
       p = (n.z <= 0.0) ? ((1.0 - abs(p.yx)) * signNotZero(p)) : p;
-      return p * 0.5 + 0.5; // -1,1 to 0,1
+      return p * 0.5 + 0.5;
     }
     vec3 octDecode(vec2 f) {
-      f = f * 2.0 - 1.0; // 0,1 to -1,1
+      f = f * 2.0 - 1.0;
       vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
       if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * signNotZero(n.xy);
       return normalize(n);
@@ -598,7 +598,6 @@ const gatherMaterial = new THREE.ShaderMaterial({
     layout(location = 1) out vec4 gDiffuse;
 
     // https://twitter.com/SebAaltonen/status/1772577195338113454
-    // https://twitter.com/SebAaltonen/status/1772577195338113454
     float linearizeDepth(float depth) {
       #ifndef USE_REVERSEDEPTHBUF
         depth = depth * 2.0 - 1.0;
@@ -622,10 +621,10 @@ const gatherMaterial = new THREE.ShaderMaterial({
     vec2 octEncode(vec3 n) {
       vec2 p = n.xy * (1.0 / (abs(n.x) + abs(n.y) + abs(n.z)));
       p = (n.z <= 0.0) ? ((1.0 - abs(p.yx)) * signNotZero(p)) : p;
-      return p * 0.5 + 0.5; // -1,1 to 0,1
+      return p * 0.5 + 0.5;
     }
     vec3 octDecode(vec2 f) {
-      f = f * 2.0 - 1.0; // 0,1 to -1,1
+      f = f * 2.0 - 1.0;
       vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
       if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * signNotZero(n.xy);
       return normalize(n);
