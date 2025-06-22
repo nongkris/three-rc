@@ -496,12 +496,31 @@ const rtMaterial = new THREE.ShaderMaterial({
       return accumulatedRadiance;
     }
 
+    const float PI = acos(-1.0);
+
+    vec2 getIntervalScale(const int cascadeLevel) {
+      const float ANGULAR_FACTOR = 4.0;
+      if (cascadeLevel == 0) return vec2(0.0, ANGULAR_FACTOR);
+      float start = pow(ANGULAR_FACTOR, float(cascadeLevel));
+      return vec2(start, start * ANGULAR_FACTOR);
+    }
+
+    vec2 getIntervalRange(const int cascadeLevel) {
+      // PI4 is the surface area of a unit sphere
+      const float maxSolidAngle = 0.005;
+      const float raysPerDim0 = 16.0; // 4x4
+      const float optimalIntervalLength = maxSolidAngle * raysPerDim0 / (PI * 4.0);
+      return intervalLength * optimalIntervalLength * getIntervalScale(cascadeLevel);
+    }
+
     void main() {
+      // Probe parameters for cascade N
       ivec2 pixel = ivec2(gl_FragCoord.xy);
       int tileSize = probeSpacing * (1 << cascadeLevel);
       int raysPerDim = (1 << (cascadeLevel + 2));
       ivec2 probeGridSize = (ivec2(resolution) + tileSize - 1) / tileSize;
 
+      // Interval parameters for current pixel
       vec2 probeUV = (vec2(pixel % probeGridSize) + 0.5) / vec2(probeGridSize);
       float probeDepth = linearizeDepth(textureLod(depthTexture, probeUV, 0.0).r);
       vec3 worldPos = getWorldPosition(probeUV, probeDepth);
@@ -509,44 +528,33 @@ const rtMaterial = new THREE.ShaderMaterial({
       vec2 rayUV = (vec2(pixel / probeGridSize) + 0.5) / float(raysPerDim);
       vec3 rayDir = octDecode(rayUV);
 
-      const float baseCascadeRange = 0.016;
-      const float cascadeRangeMultiplier = 4.0;
-      float cascadeStartRange = (cascadeLevel == 0) ? 0.0 : (baseCascadeRange * pow(cascadeRangeMultiplier, float(cascadeLevel - 1)));
-      float cascadeEndRange = baseCascadeRange * pow(cascadeRangeMultiplier, float(cascadeLevel));
-      float intervalStart = cascadeStartRange * intervalLength;
-      float intervalEnd = cascadeEndRange * intervalLength;
+      vec2 intervalRange = getIntervalRange(cascadeLevel);
 
+      // Cast radiance interval
       Ray ray;
       ray.origin = worldPos;
       ray.direction = rayDir;
-      ray.minDistance = intervalStart;
-      ray.maxDistance = intervalEnd;
+      ray.minDistance = intervalRange.x;
+      ray.maxDistance = intervalRange.y;
 
       Hit hit;
       bool isHit = traceScene(ray, hit);
 
-      vec4 radiance;
-      float occlusion;
-
+      // Sample cascade N radiance
+      vec4 radiance = vec4(0, 0, 0, 1);
       if (isHit) {
         if (hit.isEmissive) {
           radiance = hit.color;
         } else if (doAccumulation) {
           radiance = texture(accumulationTexture, probeUV);
-        } else {
-          radiance = vec4(0, 0, 0, 1);
         }
-        occlusion = 0.0;
-      } else {
-        radiance = vec4(0, 0, 0, 1);
-        occlusion = 1.0;
       }
 
+      // Merge cascade N+1 -> cascade N
       if (cascadeLevel < NUM_CASCADES - 1) {
         vec4 upperRadiance = mergeUpperCascade(probeUV, rayDir, worldPos);
 
         if (isHit) {
-          radiance.rgb += upperRadiance.rgb * occlusion;
           radiance.a *= upperRadiance.a;
         } else {
           radiance = upperRadiance;
