@@ -111,8 +111,7 @@ gltf.scene.traverse((node) => {
       // emissive: node.material.emissive ?? _defaultEmissive,
     })
 
-    node.material = new THREE.RawShaderMaterial({
-      glslVersion: '300 es',
+    node.material = new THREE.ShaderMaterial({
       defines: {
         USE_MAP: node.material.map !== null ? '1' : '0',
         USE_NORMAL_MAP: node.material.normalMap !== null ? '1' : '0',
@@ -135,14 +134,7 @@ gltf.scene.traverse((node) => {
         ior: { value: node.material.ior ?? 1.5 }, // f0 0.04
       },
       vertexShader: /* glsl */ `
-        uniform mat4 projectionMatrix;
-        uniform mat4 modelViewMatrix;
-        uniform mat3 normalMatrix;
-
-        in vec2 uv;
-        in vec3 normal;
         in vec4 tangent;
-        in vec3 position;
         out vec2 vUv;
         out vec3 vNormal;
         out vec3 vTangent;
@@ -157,9 +149,6 @@ gltf.scene.traverse((node) => {
         }
       `,
       fragmentShader: /* glsl */ `
-        precision mediump float;
-        precision mediump sampler2D;
-
         uniform bool isEmissive;
         uniform vec3 color;
         uniform float opacity;
@@ -178,7 +167,6 @@ gltf.scene.traverse((node) => {
         in vec3 vNormal;
         in vec3 vTangent;
         in vec3 vBitangent;
-        layout(location = 0) out vec4 gDiffuse;
         layout(location = 1) out vec4 gNormal;
         layout(location = 2) out vec4 gParams;
 
@@ -204,7 +192,7 @@ gltf.scene.traverse((node) => {
           normal *= gl_FrontFacing ? 1.0 : - 1.0;
           normal = (viewMatrixInverse * vec4(normal, 0)).xyz;
 
-          gDiffuse = diffuse;
+          gl_FragColor = diffuse;
           gNormal = vec4(normal * 0.5 + 0.5, isEmissive ? 1 : 0);
           gParams = vec4(roughness, metalness, anisotropy, ior);
 
