@@ -111,7 +111,6 @@ gltf.scene.traverse((node) => {
       // emissive: node.material.emissive ?? _defaultEmissive,
     })
 
-    node.material.metalness = 0
     node.material = new THREE.RawShaderMaterial({
       glslVersion: '300 es',
       defines: {
@@ -631,11 +630,37 @@ const gatherMaterial = new THREE.ShaderMaterial({
       return normalize(n);
     }
 
+    const float PI = acos(-1.0);
+    const float Fd_Lambert = 1.0 / PI;
+
+    float D_GGX(float NoH, float a) {
+      float a2 = a * a;
+      float f = (NoH * a2 - NoH) * NoH + 1.0;
+      return a2 / (PI * f * f);
+    }
+
+    vec3 F_Schlick(float u, vec3 f0) {
+      return f0 + (1.0 - f0) * pow(1.0 - u, 5.0);
+    }
+
+    float V_SmithGGXCorrelated(float NoV, float NoL, float a) {
+      float a2 = a * a;
+      float GGXL = NoV * sqrt((-NoL * a2 + NoL) * NoL + a2);
+      float GGXV = NoL * sqrt((-NoV * a2 + NoV) * NoV + a2);
+      return 0.5 / (GGXV + GGXL);
+    }
+
     void main() {
       vec3 albedo = sRGBTransferOETF(texture(albedoTexture, vUv)).rgb;
       vec4 packedNormal = texture(normalTexture, vUv);
       vec3 normal = normalize(packedNormal.rgb * 2.0 - 1.0);
       bool isEmissive = packedNormal.a > 0.0;
+
+      vec4 params = texture(paramsTexture, vUv);
+      float roughness = params.r;
+      float metalness = params.g;
+      float anisotropy = params.b;
+      float ior = params.a;
 
       float currentDepth = linearizeDepth(textureLod(depthTexture, vUv, 0.0).r);
 
@@ -680,70 +705,55 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
       const int probeTileSize = 4;
 
-      // Unpack physical parameters for specular
-      vec4 params = texture(paramsTexture, vUv);
-      float roughness = params.r;
-      float metalness = params.g;
-      float anisotropy = params.b;
-      float ior = params.a;
-
-      // Dielectric f0 (typically ~0.04)
-      float f0 = pow(ior - 1.0, 2.0) / pow(ior + 1.0, 2.0);
+      float dielectricF0 = pow(ior - 1.0, 2.0) / pow(ior + 1.0, 2.0);
+      vec3 F0 = mix(vec3(dielectricF0), albedo, metalness);
 
       vec3 diffuse = vec3(0);
       vec3 specular = vec3(0);
 
-      vec3 cameraPosition = viewMatrixInverse[3].xyz;
-      vec3 worldPos = getWorldPosition(vUv, currentDepth);
-      vec3 V = normalize(cameraPosition - worldPos);
-      vec3 R = reflect(-V, normal);
-      float exponent = mix(128.0, 1.0, roughness * roughness);
-
-      vec4 probeRadiance[4];
+      vec3 N = normal;
+      vec3 V = normalize(viewMatrixInverse[3].xyz - getWorldPosition(vUv, currentDepth));
+      vec3 R = reflect(-V, N);
 
       for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
-        vec3 radianceSum = vec3(0);
-        float radianceWeight = 0.0;
-
-        vec3 specularSum = vec3(0);
-        float specularWeight = 0.0;
+        vec3 accumulatedRadiance = vec3(0);
+        vec3 accumulatedSpecular = vec3(0);
+        float weight = 0.0;
 
         for (int directionIndex = 0; directionIndex < (probeTileSize * probeTileSize); directionIndex++) {
           ivec2 dirXY = ivec2(directionIndex % probeTileSize, directionIndex / probeTileSize);
-
           vec2 dirUV =  (vec2(dirXY) + 0.5) / float(probeTileSize);
-          vec3 direction = octDecode(dirUV);
-          float cosTheta = max(0.0, dot(normal, direction));
+          vec3 L = octDecode(dirUV);
+          vec3 H = normalize(V + L);
 
-          float weight = max(0.0, dot(R, direction));
-          weight = pow(weight, exponent); // sharper with lower roughness
+          float NoV = max(dot(N, V), 0.001);
+          float NoL = max(dot(N, L), 0.0);
+          float NoH = max(dot(N, H), 0.0);
+          float LoH = max(dot(L, H), 0.0);
 
-          if (isEmissive) {
-            radianceSum += albedo * cosTheta;
-            specularSum += albedo * weight;
-          } else {
-            ivec2 sampleCoord = dirXY * ivec2(probeGridSize) + probeCoords[probeIdx];
-            vec2 sampleUV = (vec2(sampleCoord) + 0.5) / vec2(probeGridSize * float(probeTileSize));
+          float alpha = roughness * roughness;
 
-            vec4 smpl = texture(radianceTexture, sampleUV);
-            radianceSum += smpl.rgb * cosTheta;
-            specularSum += smpl.rgb * weight;
-          }
+          float D = D_GGX(NoH, alpha);
+          float V_G = V_SmithGGXCorrelated(NoV, NoL, alpha);
+          vec3 F = F_Schlick(LoH, F0);
 
-          radianceWeight += cosTheta;
-          specularWeight += weight;
+          vec3 Fr = D * V_G * F;
+
+          ivec2 sampleCoord = dirXY * ivec2(probeGridSize) + probeCoords[probeIdx];
+          vec2 sampleUV = (vec2(sampleCoord) + 0.5) / vec2(probeGridSize * float(probeTileSize));
+          vec3 sampleColor = isEmissive ? albedo : texture(radianceTexture, sampleUV).rgb;
+
+          accumulatedRadiance += sampleColor * Fd_Lambert * NoL;
+          accumulatedSpecular += sampleColor * Fr * NoL;
+          weight += NoL;
         }
 
-        if (radianceWeight > 0.0001) diffuse += (radianceSum / radianceWeight) * w[probeIdx];
-        if (specularWeight > 0.0001) specular += (specularSum / specularWeight) * w[probeIdx];
+        diffuse += (accumulatedRadiance / weight) * w[probeIdx];
+        specular += (accumulatedSpecular / weight) * w[probeIdx];
       }
 
-      vec3 F0 = mix(vec3(f0), albedo, metalness);
-      vec3 F = F0 + (1.0 - F0) * pow(1.0 - max(dot(R, V), 0.0), 5.0);
-      specular *= F;
-
-      vec3 radiance = diffuse * (1.0 - metalness) + specular;
-      gl_FragColor = vec4(albedo * radiance, 1);
+      vec3 finalColor = diffuse * albedo * (1.0 - metalness) + specular;
+      gl_FragColor = vec4(finalColor * PI, 1);
     }
   `,
 })
