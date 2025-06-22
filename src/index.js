@@ -476,7 +476,7 @@ const rtMaterial = new THREE.ShaderMaterial({
 
       // Interval parameters for current pixel
       vec2 probeUV = (vec2(pixel % probeGridSize) + 0.5) / vec2(probeGridSize);
-      float probeDepth = linearizeDepth(textureLod(depthTexture, probeUV, 0.0).r);
+      float probeDepth = linearizeDepth(textureLod(depthTexture, probeUV, float(cascadeLevel)).r);
       vec3 worldPos = getWorldPosition(probeUV, probeDepth);
 
       vec2 rayUV = (vec2(pixel / probeGridSize) + 0.5) / float(raysPerDim);
@@ -527,7 +527,7 @@ const rtMaterial = new THREE.ShaderMaterial({
         for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
           probeCoords[probeIdx] = clamp(upperProbeBase + getBilinearOffset(probeIdx), ivec2(0), ivec2(upperProbeGridSize - 1));
           vec2 probeUV = (vec2(probeCoords[probeIdx]) + 0.5) / vec2(upperProbeGridSize);
-          float probeDepth = linearizeDepth(textureLod(depthTexture, probeUV, 0.0).r);
+          float probeDepth = linearizeDepth(textureLod(depthTexture, probeUV, float(cascadeLevel + 1)).r);
           probeWorldPos[probeIdx] = getWorldPosition(probeUV, probeDepth);
         }
 
@@ -922,7 +922,7 @@ renderer.setAnimationLoop(() => {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, NUM_CASCADES)
 
-  rtMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture
+  rtMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture // TODO: use Hi-Z min/max
   for (let i = NUM_CASCADES - 1; i >= 0; i--) {
     const [read, write] = cascadeTargets.reverse()
     renderer.setRenderTarget(write)
@@ -935,7 +935,7 @@ renderer.setAnimationLoop(() => {
   gatherMaterial.uniforms.albedoTexture.value = gBufferTarget.textures[0]
   gatherMaterial.uniforms.normalTexture.value = gBufferTarget.textures[1]
   gatherMaterial.uniforms.paramsTexture.value = gBufferTarget.textures[2]
-  gatherMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture
+  gatherMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture // TODO: use Hi-Z min/max
   gatherMaterial.uniforms.radianceTexture.value = cascadeTargets[1].texture
   renderer.render(gatherPass, camera)
 
