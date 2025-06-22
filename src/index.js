@@ -117,6 +117,8 @@ gltf.scene.traverse((node) => {
       defines: {
         USE_MAP: node.material.map !== null ? '1' : '0',
         USE_NORMAL_MAP: node.material.normalMap !== null ? '1' : '0',
+        USE_ROUGHNESS_MAP: node.material.roughnessMap !== null ? '1' : '0',
+        USE_METALNESS_MAP: node.material.metalnessMap !== null ? '1' : '0',
       },
       uniforms: {
         isEmissive: { value: isEmissive },
@@ -125,6 +127,8 @@ gltf.scene.traverse((node) => {
         alphaTest: { value: node.material.alphaTest },
         map: { value: node.material.map },
         normalMap: { value: node.material.normalMap },
+        roughnessMap: { value: node.material.roughnessMap },
+        metalnessMap: { value: node.material.metalnessMap },
         viewMatrixInverse: { value: camera.matrixWorld },
         roughness: { value: node.material.roughness },
         metalness: { value: node.material.metalness },
@@ -163,6 +167,8 @@ gltf.scene.traverse((node) => {
         uniform float alphaTest;
         uniform sampler2D map;
         uniform sampler2D normalMap;
+        uniform sampler2D roughnessMap;
+        uniform sampler2D metalnessMap;
         uniform mat4 viewMatrixInverse;
         uniform float roughness;
         uniform float metalness;
@@ -202,6 +208,13 @@ gltf.scene.traverse((node) => {
           gDiffuse = diffuse;
           gNormal = vec4(normal * 0.5 + 0.5, isEmissive ? 1 : 0);
           gParams = vec4(roughness, metalness, anisotropy, ior);
+
+          #if USE_ROUGHNESS_MAP
+            gParams.r *= texture(roughnessMap, vUv).g;
+          #endif
+          #if USE_METALNESS_MAP
+            gParams.b *= texture(metalnessMap, vUv).b;
+          #endif
         }
       `,
       alphaToCoverage: node.material.alphaTest > 0,
