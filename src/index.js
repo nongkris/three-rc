@@ -2,7 +2,14 @@ import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import { MeshBVH, MeshBVHUniformStruct, UIntVertexAttributeTexture, BVHShaderGLSL, SAH } from 'three-mesh-bvh'
+import {
+  MeshBVH,
+  MeshBVHUniformStruct,
+  FloatVertexAttributeTexture,
+  UIntVertexAttributeTexture,
+  BVHShaderGLSL,
+  SAH,
+} from 'three-mesh-bvh'
 
 function mergeGeometries(geometries) {
   let count = 0
@@ -76,19 +83,17 @@ const dracoLoader = new DRACOLoader()
 dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.5/')
 gltfLoader.setDRACOLoader(dracoLoader)
 
-// const gltf = await gltfLoader.loadAsync('sponza.glb')
+const gltf = await gltfLoader.loadAsync('sponza.glb')
 
-const gltf = await gltfLoader.loadAsync('box.glb')
-camera.copy(gltf.cameras[0])
-controls.target.set(-2.7800006826243853, 2.743999749127308, -2.796000127044043)
-camera.position.z *= 1.2
-gltf.scene.children[5].material.color.set(0xffffff)
-gltf.scene.children[5].material.emissiveIntensity *= Math.PI
+// const gltf = await gltfLoader.loadAsync('box.glb')
+// camera.copy(gltf.cameras[0])
+// controls.target.set(-2.7800006826243853, 2.743999749127308, -2.796000127044043)
+// camera.position.z *= 1.2
+// gltf.scene.children[5].material.color.set(0xffffff)
+// gltf.scene.children[5].material.emissiveIntensity *= Math.PI
 
 // gltf.scene.children[7].visible = false
 // gltf.scene.children[8].visible = false
-
-let geometryId = 0
 
 const cube = new THREE.Mesh(
   new THREE.BoxGeometry(),
@@ -98,6 +103,52 @@ cube.position.y = 0.5
 // gltf.scene.add(cube)
 
 const _defaultEmissive = new THREE.Color(0x000000)
+
+let width = 0
+let height = 0
+let depth = 0
+
+const bitmaps = []
+gltf.scene.traverse((node) => {
+  if (node.geometry) {
+    if (node.material?.map) {
+      const imageBitmap = node.material.map.source.data
+      bitmaps.push(imageBitmap)
+      width = Math.max(width, imageBitmap.width)
+      height = Math.max(height, imageBitmap.height)
+      depth++
+    }
+  }
+})
+
+const layerSize = width * height * 4
+const data = new Uint8Array(layerSize * depth)
+
+const canvas = new OffscreenCanvas(width, height)
+const ctx = canvas.getContext('2d', { willReadFrequently: true })
+
+for (let i = 0; i < depth; i++) {
+  const bitmap = bitmaps[i]
+
+  ctx.clearRect(0, 0, width, height)
+  ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height, 0, 0, width, height)
+
+  const imageData = ctx.getImageData(0, 0, width, height)
+  data.set(imageData.data, i * layerSize)
+}
+
+const texture = new THREE.DataArrayTexture(data, width, height, depth)
+texture.format = THREE.RGBAFormat
+texture.type = THREE.UnsignedByteType
+texture.minFilter = THREE.LinearFilter
+texture.magFilter = THREE.LinearFilter
+texture.wrapS = THREE.RepeatWrapping
+texture.wrapT = THREE.RepeatWrapping
+texture.unpackAlignment = 1
+texture.needsUpdate = true
+
+let geometryId = 0
+let mapIndex = 0
 
 const geometries = []
 const materials = []
@@ -117,6 +168,7 @@ gltf.scene.traverse((node) => {
 
     materials.push({
       emissive: new THREE.Color(node.material.emissive).multiplyScalar(node.material.emissiveIntensity),
+      map: node.material.map ? mapIndex++ : -1,
     })
 
     node.material = new THREE.ShaderMaterial({
@@ -284,10 +336,11 @@ const rtMaterial = new THREE.ShaderMaterial({
     depthTexture: { value: null },
     bvh: { value: new MeshBVHUniformStruct() },
     idAttribute: { value: new UIntVertexAttributeTexture() },
+    normalAttribute: { value: new FloatVertexAttributeTexture() },
+    uvAttribute: { value: new FloatVertexAttributeTexture() },
+    map: { value: texture },
     materials: { value: materials },
     viewMatrixInverse: { value: camera.matrixWorld },
-    doAccumulation: { value: false },
-    accumulationTexture: { value: null },
   },
   vertexShader: /* glsl */ `
     out vec2 vUv;
@@ -304,6 +357,7 @@ const rtMaterial = new THREE.ShaderMaterial({
 
     struct Material {
       vec3 emissive;
+      int map;
     };
     uniform Material[DEPTH] materials;
 
@@ -313,12 +367,13 @@ const rtMaterial = new THREE.ShaderMaterial({
     uniform float intervalLength;
     uniform sampler2D cascadeTexture;
     uniform sampler2D depthTexture;
-    uniform sampler2D accumulationTexture;
-    uniform bool doAccumulation;
 
     uniform mat4 projectionMatrix;
     uniform mat4 viewMatrixInverse;
+    uniform sampler2D normalAttribute;
+    uniform sampler2D uvAttribute;
     uniform usampler2D idAttribute;
+    uniform sampler2DArray map;
     uniform BVH bvh;
     in vec2 vUv;
     in vec3 vPosition;
@@ -338,28 +393,65 @@ const rtMaterial = new THREE.ShaderMaterial({
 
     struct Hit {
       vec4 color;
-      bool isEmissive;
     };
 
-    bool traceScene(const Ray ray, inout Hit hit) {
-      vec3 rayPosition = ray.origin + ray.direction * ray.minDistance;
+    bool traceScene(const Ray initialRay, out Hit hit) {
+      Ray ray = initialRay;
+      vec3 accumulatedColor = vec3(0);
+      vec3 throughput = vec3(1);
+      bool hitAnything = false;
 
-      uvec4 faceIndices = uvec4(0u);
-      vec3 faceNormal = vec3(0, 0, 1);
-      vec3 barycoord = vec3(0);
-      float side = 1.0;
-      float dist = 0.0;
+      const int NUM_BOUNCES = 1;
+      for (int bounce = 0; bounce < NUM_BOUNCES; bounce++) {
+        vec3 rayPosition = ray.origin + ray.direction * ray.minDistance;
 
-      bool isHit = bvhIntersectFirstHit(bvh, rayPosition, ray.direction, faceIndices, faceNormal, barycoord, side, dist);
-      if (!isHit || dist > ray.maxDistance /*|| dist <= ray.minDistance*/) return false;
+        uvec4 faceIndices = uvec4(0u);
+        vec3 faceNormal = vec3(0);
+        vec3 barycoord = vec3(0);
+        float side = 1.0;
+        float dist = 0.0;
 
-      uint id = uTexelFetch1D(idAttribute, faceIndices.x).r;
-      Material material = materials[id];
+        bool isHit = bvhIntersectFirstHit(bvh, rayPosition, ray.direction, faceIndices, faceNormal, barycoord, side, dist);
+        if (dist > ray.maxDistance) break;
 
-      hit.color = vec4(material.emissive, 1);
-      hit.isEmissive = dot(material.emissive, material.emissive) > 0.0;
+        // On miss, evaluate environment light
+        if (!isHit) {
+          accumulatedColor += throughput * getEnvColor(ray.direction);
+          break;
+        }
 
-      return isHit;
+        uint id = uTexelFetch1D(idAttribute, faceIndices.x).r;
+        Material material = materials[id];
+        hitAnything = true;
+
+        // Accumulate emission
+        accumulatedColor += throughput * material.emissive;
+
+        // Skip material evaluation if single bounce (direct lighting)
+        if (NUM_BOUNCES == 1) break;
+
+        // Terminate early if hitting a light to avoid multiple light hits
+        if (dot(material.emissive, material.emissive) > 0.0) break;
+
+        // Evaluate material for bounce lighting
+        if (material.map != -1) {
+          vec2 uv = textureSampleBarycoord(uvAttribute, barycoord, faceIndices.xyz).xy;
+          vec4 diffuse = texture(map, vec3(uv, material.map));
+          throughput *= diffuse.rgb * diffuse.a;
+        }
+
+        // Reflect next ray from hit normal
+        vec3 hitPoint = ray.origin + ray.direction * dist;
+        // vec3 normal = normalize(faceNormal * side);
+        vec3 normal = textureSampleBarycoord(normalAttribute, barycoord, faceIndices.xyz).xyz;
+        ray.origin = hitPoint + normal * 0.001;
+        ray.direction = reflect(ray.direction, normal);
+        ray.minDistance = 0.001;
+      }
+
+      hit.color = vec4(accumulatedColor, 1);
+
+      return hitAnything;
     }
 
     // https://jcgt.org/published/0003/02/01/paper.pdf
@@ -491,13 +583,9 @@ const rtMaterial = new THREE.ShaderMaterial({
       // Sample cascade N radiance
       vec4 radiance = vec4(0, 0, 0, 1);
       if (isHit) {
-        if (hit.isEmissive) {
-          radiance = hit.color;
-        } else if (doAccumulation) {
-          radiance = texture(accumulationTexture, probeUV);
-        }
+        radiance = hit.color;
       } else if (cascadeLevel == NUM_CASCADES - 1) {
-        // radiance = vec4(getEnvColor(rayDir), 1);
+        radiance = vec4(getEnvColor(rayDir), 1);
       }
 
       // Merge cascade N+1 -> cascade N
@@ -565,6 +653,8 @@ rtPass.frustumCulled = false
 const mergedGeometry = mergeGeometries(geometries)
 const bvh = new MeshBVH(mergedGeometry, { maxLeafTris: 1, strategy: SAH })
 rtMaterial.uniforms.bvh.value.updateFrom(bvh)
+rtMaterial.uniforms.normalAttribute.value.updateFrom(mergedGeometry.attributes.normal)
+rtMaterial.uniforms.uvAttribute.value.updateFrom(mergedGeometry.attributes.uv)
 rtMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
 
 const gatherMaterial = new THREE.ShaderMaterial({
@@ -595,7 +685,6 @@ const gatherMaterial = new THREE.ShaderMaterial({
     uniform sampler2D paramsTexture;
     uniform vec2 resolution;
     in vec2 vUv;
-    layout(location = 1) out vec4 gDiffuse;
 
     // https://twitter.com/SebAaltonen/status/1772577195338113454
     float linearizeDepth(float depth) {
@@ -730,7 +819,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
           ivec2 dirXY = ivec2(directionIndex % probeTileSize, directionIndex / probeTileSize);
           vec2 dirUV =  (vec2(dirXY) + 0.5) / float(probeTileSize);
 
-          // Sample emissivity in direction
+          // Sample emission in direction
           ivec2 sampleCoord = dirXY * ivec2(probeGridSize) + probeCoord;
           vec2 sampleUV = (vec2(sampleCoord) + 0.5) / vec2(probeGridSize * float(probeTileSize));
           vec3 sampleColor = isEmissive ? albedo : texture(radianceTexture, sampleUV).rgb;
@@ -766,7 +855,6 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
       vec3 finalColor = diffuse * albedo * (1.0 - metalness) + specular;
       gl_FragColor = vec4(finalColor, 1);
-      gDiffuse = vec4(diffuse * albedo, 1);
     }
   `,
 })
@@ -817,7 +905,7 @@ const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 3, samples: 8 }
 gBufferTarget.depthTexture = new THREE.DepthTexture(0, 0)
 gBufferTarget.depthTexture.type = THREE.FloatType
 
-const compositeTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, type: THREE.HalfFloatType })
+const compositeTarget = new THREE.WebGLRenderTarget(0, 0, { type: THREE.HalfFloatType })
 
 let NUM_CASCADES = 0
 const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
@@ -893,17 +981,6 @@ controls.addEventListener('start', () => (isMoving = true))
 controls.addEventListener('end', () => (isMoving = false))
 
 renderer.setAnimationLoop(() => {
-  // rtMaterial.uniforms.accumulationTexture.value = compositeTarget.textures[1]
-  // if (isMoving) {
-  //   frame = -1
-  //   rtMaterial.uniforms.doAccumulation.value = false
-  // } else {
-  //   frame++
-  //   if (frame == 1) compositeTarget.dispose() // clear
-  //   if (frame > 0) {
-  //     rtMaterial.uniforms.doAccumulation.value = true
-  //   }
-  // }
   renderer.setRenderTarget(gBufferTarget)
   renderer.render(gltf.scene, camera)
 
