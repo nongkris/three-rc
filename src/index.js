@@ -846,20 +846,20 @@ onresize = () => {
 
   // Use POT for internal resolution for ANGLE/D3Dx
   // https://bugs.chromium.org/p/chromium/issues/detail?id=1383129
-  const w = Math.pow(2, Math.ceil(Math.log2(innerWidth)))
-  const h = Math.pow(2, Math.ceil(Math.log2(innerHeight)))
+  const width = Math.floor(dpr * Math.pow(2, Math.ceil(Math.log2(innerWidth))))
+  const height = Math.floor(dpr * Math.pow(2, Math.ceil(Math.log2(innerHeight))))
 
-  resolution.set(Math.floor(w * dpr), Math.floor(h * dpr))
-  hizTarget.setSize(...resolution)
-  gBufferTarget.setSize(...resolution)
-  compositeTarget.setSize(...resolution)
-  camera.aspect = w / h
+  resolution.set(width, height)
+  hizTarget.setSize(width, height)
+  gBufferTarget.setSize(width, height)
+  compositeTarget.setSize(width, height)
+  camera.aspect = width / height
   camera.updateProjectionMatrix()
 
-  NUM_CASCADES = Math.ceil(Math.log(Math.max(...resolution), 4))
+  NUM_CASCADES = Math.ceil(Math.log(Math.max(width, height), 4))
   for (const cascadeTarget of cascadeTargets) {
     cascadeTarget.texture.type = THREE.HalfFloatType
-    cascadeTarget.setSize(...resolution)
+    cascadeTarget.setSize(width, height)
   }
   rtMaterial.defines.NUM_CASCADES = '' + NUM_CASCADES
   rtMaterial.dispose()
@@ -922,11 +922,11 @@ renderer.setAnimationLoop(() => {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hizTexture, cascadeLevel)
 
     // Downsample previous level
-    renderer.setViewport(0, 0, resolution.width >> cascadeLevel, resolution.height >> cascadeLevel)
+    renderer.setViewport(0, 0, hizTarget.width >> cascadeLevel, hizTarget.height >> cascadeLevel)
     hizMaterial.uniforms.cascadeLevel.value = cascadeLevel
     renderer.render(hizPass, camera)
   }
-  renderer.setViewport(0, 0, resolution.width, resolution.height)
+  renderer.setViewport(0, 0, hizTarget.width, hizTarget.height)
 
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hizTexture, 0)
   gl.bindTexture(gl.TEXTURE_2D, hizTexture)
