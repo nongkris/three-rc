@@ -76,7 +76,17 @@ const dracoLoader = new DRACOLoader()
 dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.5/')
 gltfLoader.setDRACOLoader(dracoLoader)
 
-const gltf = await gltfLoader.loadAsync('sponza.glb')
+// const gltf = await gltfLoader.loadAsync('sponza.glb')
+
+const gltf = await gltfLoader.loadAsync('box.glb')
+camera.copy(gltf.cameras[0])
+controls.target.set(-2.7800006826243853, 2.743999749127308, -2.796000127044043)
+camera.position.z *= 1.2
+gltf.scene.children[5].material.color.set(0xffffff)
+gltf.scene.children[5].material.emissiveIntensity *= Math.PI
+
+// gltf.scene.children[7].visible = false
+// gltf.scene.children[8].visible = false
 
 let geometryId = 0
 
@@ -85,7 +95,7 @@ const cube = new THREE.Mesh(
   new THREE.MeshStandardMaterial({ emissive: new THREE.Color(0xffffff), emissiveIntensity: 1 }),
 )
 cube.position.y = 0.5
-gltf.scene.add(cube)
+// gltf.scene.add(cube)
 
 const _defaultEmissive = new THREE.Color(0x000000)
 
@@ -93,7 +103,7 @@ const geometries = []
 const materials = []
 gltf.scene.updateMatrixWorld()
 gltf.scene.traverse((node) => {
-  if (node.isMesh) {
+  if (node.isMesh && node.visible) {
     const geometry = node.geometry.clone()
     geometry.setAttribute('id', new THREE.BufferAttribute(new Uint32Array(geometry.index.count).fill(geometryId++), 1))
     geometry.applyMatrix4(node.matrixWorld)
@@ -106,9 +116,7 @@ gltf.scene.traverse((node) => {
       node.material.emissiveIntensity > 0
 
     materials.push({
-      isEmissive,
-      // emissiveIntensity: node.material.emissiveIntensity ?? 0,
-      // emissive: node.material.emissive ?? _defaultEmissive,
+      emissive: new THREE.Color(node.material.emissive).multiplyScalar(node.material.emissiveIntensity),
     })
 
     node.material = new THREE.ShaderMaterial({
@@ -295,9 +303,7 @@ const rtMaterial = new THREE.ShaderMaterial({
     ${BVHShaderGLSL.bvh_ray_functions}
 
     struct Material {
-      bool isEmissive;
-      // int map;
-      // float alphaTest;
+      vec3 emissive;
     };
     uniform Material[DEPTH] materials;
 
@@ -318,6 +324,11 @@ const rtMaterial = new THREE.ShaderMaterial({
     in vec3 vPosition;
     in vec4 vClip;
 
+    vec3 getEnvColor(vec3 rayDir) {
+      const vec3 sunColor = vec3(0.7, 0.8, 1.0) * acos(-1.0) * 4.0;
+      return sunColor * (1.0 - rayDir.y * 0.5);
+    }
+
     struct Ray {
       vec3 origin;
       vec3 direction;
@@ -331,7 +342,6 @@ const rtMaterial = new THREE.ShaderMaterial({
     };
 
     bool traceScene(const Ray ray, inout Hit hit) {
-      vec4 color = vec4(0);
       vec3 rayPosition = ray.origin + ray.direction * ray.minDistance;
 
       uvec4 faceIndices = uvec4(0u);
@@ -346,12 +356,8 @@ const rtMaterial = new THREE.ShaderMaterial({
       uint id = uTexelFetch1D(idAttribute, faceIndices.x).r;
       Material material = materials[id];
 
-      if (id == 103u) {
-        color = vec4(1);
-      }
-
-      hit.color = color;
-      hit.isEmissive = material.isEmissive;
+      hit.color = vec4(material.emissive, 1);
+      hit.isEmissive = dot(material.emissive, material.emissive) > 0.0;
 
       return isHit;
     }
@@ -384,7 +390,7 @@ const rtMaterial = new THREE.ShaderMaterial({
       return vec3(-halfTanFov * (uv * 2.0 - 1.0) * viewZ, viewZ);
     }
     vec3 getWorldPosition(vec2 uv, float viewZ) {
-      const float depthBias = 0.98;
+      const float depthBias = 0.98; // 0.98 | 0.9993 | 0.996
       vec3 viewPosition = getViewPosition(uv, viewZ);
       return (viewMatrixInverse * vec4(viewPosition * depthBias, 1)).xyz;
     }
@@ -431,8 +437,8 @@ const rtMaterial = new THREE.ShaderMaterial({
       // PI4 is the surface area of a unit sphere
       const float maxSolidAngle = 0.005;
       const float raysPerDim0 = 4.0;
-      const float optimalIntervalLength = maxSolidAngle * (raysPerDim0 * raysPerDim0) / (PI * 4.0);
-      return intervalLength * optimalIntervalLength * getIntervalScale(cascadeLevel);
+      const float baseIntervalLength = maxSolidAngle * (raysPerDim0 * raysPerDim0) / (PI * 4.0);
+      return intervalLength * baseIntervalLength * getIntervalScale(cascadeLevel);
     }
 
     vec4 getBilinearWeights(vec2 ratio) {
@@ -490,6 +496,8 @@ const rtMaterial = new THREE.ShaderMaterial({
         } else if (doAccumulation) {
           radiance = texture(accumulationTexture, probeUV);
         }
+      } else if (cascadeLevel == NUM_CASCADES - 1) {
+        // radiance = vec4(getEnvColor(rayDir), 1);
       }
 
       // Merge cascade N+1 -> cascade N
@@ -642,6 +650,21 @@ const gatherMaterial = new THREE.ShaderMaterial({
       return offsets[offsetIndex];
     }
 
+    // Computes cosine weight by taking the average of NoL over the probe hemisphere
+    float computeCosineWeight(ivec2 dirXY, vec3 normal, int probeTileSize) {
+      float cosTheta = 0.0;
+
+      for (int i = 0; i < 4; i++) {
+        float x = 0.25 + 0.5 * float(i % 2);
+        float y = 0.25 + 0.5 * float(i / 2);
+        vec2 intervalUV = (vec2(dirXY) + vec2(x, y)) / float(probeTileSize);
+        vec3 intervalDir = octDecode(intervalUV);
+        cosTheta += max(0.0, dot(normal, intervalDir)) * 0.25;
+      }
+
+      return cosTheta;
+    }
+
     const float PI = acos(-1.0);
     const float Fd_Lambert = 1.0 / PI;
 
@@ -689,7 +712,6 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
       vec3 N = normal;
       vec3 V = normalize(viewMatrixInverse[3].xyz - getWorldPosition(vUv, currentDepth));
-      vec3 R = reflect(-V, N);
 
       // Gather probe lighting
       vec3 diffuse = vec3(0);
@@ -731,19 +753,20 @@ const gatherMaterial = new THREE.ShaderMaterial({
           vec3 Fr = D * V_G * F;
 
           // Accumulate with cosine weighting, track diffuse separately for multi-bounce
-          accumulatedDiffuse += sampleColor * Fd_Lambert * NoL;
+          // float cosTheta = computeCosineWeight(dirXY, normal, probeTileSize);
+          float cosTheta = NoL;
+          accumulatedDiffuse += sampleColor * Fd_Lambert * cosTheta;
           accumulatedSpecular += sampleColor * Fr * NoL;
-          cosineWeight += NoL;
+          cosineWeight += cosTheta;
         }
 
         diffuse += (accumulatedDiffuse / cosineWeight) * bilinearWeights[probeIdx];
-        specular += (accumulatedSpecular / cosineWeight) * bilinearWeights[probeIdx];
+        specular += accumulatedSpecular * bilinearWeights[probeIdx];
       }
 
-      // PI is used for artist friendly lighting
       vec3 finalColor = diffuse * albedo * (1.0 - metalness) + specular;
-      gl_FragColor = vec4(finalColor * PI, 1);
-      gDiffuse = vec4(diffuse * albedo * PI, 1);
+      gl_FragColor = vec4(finalColor, 1);
+      gDiffuse = vec4(diffuse * albedo, 1);
     }
   `,
 })
@@ -870,17 +893,17 @@ controls.addEventListener('start', () => (isMoving = true))
 controls.addEventListener('end', () => (isMoving = false))
 
 renderer.setAnimationLoop(() => {
-  rtMaterial.uniforms.accumulationTexture.value = compositeTarget.textures[1]
-  if (isMoving) {
-    frame = -1
-    rtMaterial.uniforms.doAccumulation.value = false
-  } else {
-    frame++
-    if (frame == 1) compositeTarget.dispose() // clear
-    if (frame > 0) {
-      rtMaterial.uniforms.doAccumulation.value = true
-    }
-  }
+  // rtMaterial.uniforms.accumulationTexture.value = compositeTarget.textures[1]
+  // if (isMoving) {
+  //   frame = -1
+  //   rtMaterial.uniforms.doAccumulation.value = false
+  // } else {
+  //   frame++
+  //   if (frame == 1) compositeTarget.dispose() // clear
+  //   if (frame > 0) {
+  //     rtMaterial.uniforms.doAccumulation.value = true
+  //   }
+  // }
   renderer.setRenderTarget(gBufferTarget)
   renderer.render(gltf.scene, camera)
 
