@@ -72,10 +72,10 @@ document.body.appendChild(renderer.domElement)
 THREE.Texture.DEFAULT_ANISOTROPY = renderer.capabilities.getMaxAnisotropy()
 
 const camera = new THREE.PerspectiveCamera(75)
-camera.position.set(2.590382625413774, 2.1460474077233154, 0.49880073071214004)
+camera.position.set(-0.8706605684028507, 2.2165019092459364, 3.070496327098717)
 
 const controls = new OrbitControls(camera, renderer.domElement)
-controls.target.set(-0.322375941979306, 1.1868805489553553, 0.1008855825719789)
+controls.target.set(-0.5092487010358047, 1.097776895374574, -0.3392563821659754)
 controls.update()
 
 const gltfLoader = new GLTFLoader()
@@ -85,78 +85,15 @@ gltfLoader.setDRACOLoader(dracoLoader)
 
 const gltf = await gltfLoader.loadAsync('sponza.glb')
 
-// const gltf = await gltfLoader.loadAsync('box.glb')
-// camera.copy(gltf.cameras[0])
-// controls.target.set(-2.7800006826243853, 2.743999749127308, -2.796000127044043)
-// camera.position.z *= 1.2
-// gltf.scene.children[5].material.color.set(0xffffff)
-// gltf.scene.children[5].material.emissiveIntensity *= Math.PI
-
-// gltf.scene.children[7].visible = false
-// gltf.scene.children[8].visible = false
-
-const cube = new THREE.Mesh(
-  new THREE.BoxGeometry(),
-  new THREE.MeshStandardMaterial({ emissive: new THREE.Color(0xffffff), emissiveIntensity: 1 }),
-)
-cube.position.y = 0.5
-// gltf.scene.add(cube)
-
-const _defaultEmissive = new THREE.Color(0x000000)
-
-let width = 0
-let height = 0
-let depth = 0
-
-const bitmaps = []
-gltf.scene.traverse((node) => {
-  if (node.geometry) {
-    if (node.material?.map) {
-      const imageBitmap = node.material.map.source.data
-      bitmaps.push(imageBitmap)
-      width = Math.max(width, imageBitmap.width)
-      height = Math.max(height, imageBitmap.height)
-      depth++
-    }
-  }
-})
-
-const layerSize = width * height * 4
-const data = new Uint8Array(layerSize * depth)
-
-const canvas = new OffscreenCanvas(width, height)
-const ctx = canvas.getContext('2d', { willReadFrequently: true })
-
-for (let i = 0; i < depth; i++) {
-  const bitmap = bitmaps[i]
-
-  ctx.clearRect(0, 0, width, height)
-  ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height, 0, 0, width, height)
-
-  const imageData = ctx.getImageData(0, 0, width, height)
-  data.set(imageData.data, i * layerSize)
-}
-
-const texture = new THREE.DataArrayTexture(data, width, height, depth)
-texture.format = THREE.RGBAFormat
-texture.type = THREE.UnsignedByteType
-texture.minFilter = THREE.LinearFilter
-texture.magFilter = THREE.LinearFilter
-texture.wrapS = THREE.RepeatWrapping
-texture.wrapT = THREE.RepeatWrapping
-texture.unpackAlignment = 1
-texture.needsUpdate = true
-
-let geometryId = 0
-let mapIndex = 0
-
 const geometries = []
 const materials = []
+const bitmaps = []
 gltf.scene.updateMatrixWorld()
 gltf.scene.traverse((node) => {
   if (node.isMesh && node.visible) {
+    const geometryId = geometries.length
     const geometry = node.geometry.clone()
-    geometry.setAttribute('id', new THREE.BufferAttribute(new Uint32Array(geometry.index.count).fill(geometryId++), 1))
+    geometry.setAttribute('id', new THREE.BufferAttribute(new Uint32Array(geometry.index.count).fill(geometryId), 1))
     geometry.applyMatrix4(node.matrixWorld)
     geometries.push(geometry)
 
@@ -166,111 +103,60 @@ gltf.scene.traverse((node) => {
       node.material.emissive.b > 0 &&
       node.material.emissiveIntensity > 0
 
+    let mapIndex = -1
+    if (node.material.map) {
+      mapIndex = bitmaps.length
+      bitmaps.push(node.material.map.source.data)
+    }
+
     materials.push({
       emissive: new THREE.Color(node.material.emissive).multiplyScalar(node.material.emissiveIntensity),
-      map: node.material.map ? mapIndex++ : -1,
+      map: mapIndex,
     })
 
-    node.material = new THREE.ShaderMaterial({
-      defines: {
-        USE_MAP: node.material.map !== null ? '1' : '0',
-        USE_NORMAL_MAP: node.material.normalMap !== null ? '1' : '0',
-        USE_ROUGHNESS_MAP: node.material.roughnessMap !== null ? '1' : '0',
-        USE_METALNESS_MAP: node.material.metalnessMap !== null ? '1' : '0',
-      },
-      uniforms: {
-        isEmissive: { value: isEmissive },
-        color: { value: node.material.color },
-        opacity: { value: node.material.opacity },
-        alphaTest: { value: node.material.alphaTest },
-        map: { value: node.material.map },
-        normalMap: { value: node.material.normalMap },
-        roughnessMap: { value: node.material.roughnessMap },
-        metalnessMap: { value: node.material.metalnessMap },
-        viewMatrixInverse: { value: camera.matrixWorld },
-        roughness: { value: node.material.roughness },
-        metalness: { value: node.material.metalness },
-        anisotropy: { value: node.material.anisotropy ?? 0 },
-        ior: { value: node.material.ior ?? 1.5 }, // f0 0.04
-      },
-      vertexShader: /* glsl */ `
-        in vec4 tangent;
-        out vec2 vUv;
-        out vec3 vNormal;
-        out vec3 vTangent;
-        out vec3 vBitangent;
-
-        void main() {
-          vUv = uv;
-          vNormal = normalize(normalMatrix * normal);
-          vTangent = normalize((modelViewMatrix * vec4(tangent.xyz, 0)).xyz);
-          vBitangent = normalize(cross(vNormal, vTangent) * tangent.w);
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1);
+    node.material.onBeforeCompile = (shader) => {
+      shader.fragmentShader = shader.fragmentShader
+        .replace('void main', 'layout(location = 1) out vec4 gNormal;layout(location = 2) out vec4 gParams;void main')
+        .replace(
+          /}\s*$/,
+          `
+            gl_FragColor = diffuseColor;
+            gNormal = vec4(normal * 0.5 + 0.5, ${isEmissive ? 1 : 0});
+            gParams = vec4(roughness, metalness, 0, 0/*anisotropy, ior*/);
         }
       `,
-      fragmentShader: /* glsl */ `
-        uniform bool isEmissive;
-        uniform vec3 color;
-        uniform float opacity;
-        uniform float alphaTest;
-        uniform sampler2D map;
-        uniform sampler2D normalMap;
-        uniform sampler2D roughnessMap;
-        uniform sampler2D metalnessMap;
-        uniform mat4 viewMatrixInverse;
-        uniform float roughness;
-        uniform float metalness;
-        uniform float anisotropy;
-        uniform float ior;
-
-        in vec2 vUv;
-        in vec3 vNormal;
-        in vec3 vTangent;
-        in vec3 vBitangent;
-        layout(location = 1) out vec4 gNormal;
-        layout(location = 2) out vec4 gParams;
-
-        void main() {
-          vec4 diffuse = vec4(color, opacity);
-          #if USE_MAP
-            diffuse *= texture(map, vUv);
-
-            #ifdef ALPHA_TO_COVERAGE
-              diffuse.a = smoothstep(alphaTest, alphaTest + fwidth(diffuse.a), diffuse.a);
-              if (diffuse.a == 0.0) discard;
-            #else
-              if (diffuse.a < alphaTest) discard;
-            #endif
-          #endif
-
-          vec3 normal = normalize(vNormal);
-          #if USE_NORMAL_MAP
-            mat3 TBN = mat3(normalize(vTangent), normalize(vBitangent), normal);
-            normal = texture(normalMap, vUv).rgb * 2.0 - 1.0;
-            normal = normalize(TBN * normal);
-          #endif
-          normal *= gl_FrontFacing ? 1.0 : - 1.0;
-          normal = (viewMatrixInverse * vec4(normal, 0)).xyz;
-
-          gl_FragColor = diffuse;
-          gNormal = vec4(normal * 0.5 + 0.5, isEmissive ? 1 : 0);
-          gParams = vec4(roughness, metalness, anisotropy, ior);
-
-          #if USE_ROUGHNESS_MAP
-            gParams.r *= texture(roughnessMap, vUv).g;
-          #endif
-          #if USE_METALNESS_MAP
-            gParams.b *= texture(metalnessMap, vUv).b;
-          #endif
-        }
-      `,
-      alphaToCoverage: node.material.alphaTest > 0,
-      transparent: node.material.opacity < 1,
-      depthWrite: node.material.opacity >= 1,
-      side: THREE.DoubleSide,
-    })
+        )
+    }
   }
 })
+
+const width = 512
+const height = 512
+const layerSize = width * height * 4
+const data = new Uint8Array(layerSize * bitmaps.length)
+
+const canvas = new OffscreenCanvas(width, height)
+const ctx = canvas.getContext('2d', { willReadFrequently: true })
+
+for (let i = 0; i < bitmaps.length; i++) {
+  const bitmap = bitmaps[i]
+
+  ctx.clearRect(0, 0, width, height)
+  ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height, 0, 0, width, height)
+
+  const imageData = ctx.getImageData(0, 0, width, height)
+  data.set(imageData.data, i * layerSize)
+}
+
+const texture = new THREE.DataArrayTexture(data, width, height, bitmaps.length)
+texture.format = THREE.RGBAFormat
+texture.type = THREE.UnsignedByteType
+texture.minFilter = THREE.LinearFilter
+texture.magFilter = THREE.LinearFilter
+texture.wrapS = THREE.RepeatWrapping
+texture.wrapT = THREE.RepeatWrapping
+texture.unpackAlignment = 1
+texture.needsUpdate = true
 
 const hizMaterial = new THREE.ShaderMaterial({
   uniforms: {
@@ -781,7 +667,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
       vec3 albedo = sRGBTransferOETF(texture(albedoTexture, uv)).rgb;
       vec4 packedNormal = texture(normalTexture, uv);
-      vec3 normal = normalize(packedNormal.rgb * 2.0 - 1.0);
+      vec3 normal = normalize((viewMatrixInverse * vec4(packedNormal.rgb * 2.0 - 1.0, 0)).xyz);
       bool isEmissive = packedNormal.a > 0.0;
 
       vec4 params = texture(paramsTexture, uv);
