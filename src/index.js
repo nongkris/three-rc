@@ -781,7 +781,7 @@ let doRender = true
 
 onresize = () => {
   // const dpr = Math.min(2, Math.max(1, devicePixelRatio))
-  const dpr = devicePixelRatio
+  const dpr = 1
 
   renderer.setSize(innerWidth, innerHeight)
   renderer.setPixelRatio(dpr)
