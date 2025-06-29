@@ -225,6 +225,7 @@ const rtMaterial = new THREE.ShaderMaterial({
     map: { value: texture },
     materials: { value: materials },
     viewMatrixInverse: { value: camera.matrixWorld },
+    numBounces: { value: 4 },
   },
   vertexShader: /* glsl */ `
     out vec2 vUv;
@@ -259,6 +260,7 @@ const rtMaterial = new THREE.ShaderMaterial({
     uniform usampler2D idAttribute;
     uniform sampler2DArray map;
     uniform BVH bvh;
+    uniform int numBounces;
     in vec2 vUv;
     in vec3 vPosition;
     in vec4 vClip;
@@ -284,8 +286,7 @@ const rtMaterial = new THREE.ShaderMaterial({
       vec3 throughput = vec3(1);
       bool hitAnything = false;
 
-      const int NUM_BOUNCES = 1;
-      for (int bounce = 0; bounce < NUM_BOUNCES; bounce++) {
+      for (int bounce = 0; bounce < numBounces; bounce++) {
         vec3 rayPosition = ray.origin + ray.direction * ray.minDistance;
 
         uvec4 faceIndices = uvec4(0u);
@@ -311,7 +312,7 @@ const rtMaterial = new THREE.ShaderMaterial({
         hit.color += throughput * material.emissive;
 
         // Skip material evaluation if single bounce (direct lighting)
-        if (NUM_BOUNCES == 1) break;
+        if (numBounces == 1) break;
 
         // Terminate early if hitting a light to avoid multiple light hits
         if (dot(material.emissive, material.emissive) > 0.0) break;
@@ -776,9 +777,11 @@ let hizTexture = null
 /** @type WebGLFramebuffer */
 let hizFramebuffer = null
 
+let doRender = true
+
 onresize = () => {
   // const dpr = Math.min(2, Math.max(1, devicePixelRatio))
-  const dpr = 1
+  const dpr = devicePixelRatio
 
   renderer.setSize(innerWidth, innerHeight)
   renderer.setPixelRatio(dpr)
@@ -822,10 +825,25 @@ onresize = () => {
   renderer.properties.get(hizTarget).__autoAllocateDepthBuffer = false
   renderer.properties.get(hizTarget).__webglFramebuffer = hizFramebuffer
   renderer.properties.get(hizTarget).__useDefaultFramebuffer = false
+
+  doRender = true
 }
 onresize()
 
+controls.addEventListener('change', () => {
+  doRender = true
+  rtMaterial.uniforms.numBounces.value = 1
+})
+
+controls.addEventListener('end', () => {
+  doRender = true
+  rtMaterial.uniforms.numBounces.value = 4
+})
+
 renderer.setAnimationLoop(() => {
+  if (!doRender) return
+  doRender = false
+
   renderer.setRenderTarget(gBufferTarget)
   renderer.render(gltf.scene, camera)
 
