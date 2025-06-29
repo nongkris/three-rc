@@ -731,8 +731,9 @@ const gatherMaterial = new THREE.ShaderMaterial({
 
           vec3 Fr = D * V_G * F;
 
-          // Accumulate with cosine weighting, track diffuse separately for multi-bounce
+          // TODO: octrahedral rays are not equal area and create bias in some directions (e.g., Cornell Box)
           // float cosTheta = computeCosineWeight(dirXY, normal, probeTileSize);
+
           float cosTheta = NoL;
           accumulatedDiffuse += sampleColor * Fd_Lambert * cosTheta;
           accumulatedSpecular += sampleColor * Fr * NoL;
@@ -744,7 +745,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
       }
 
       vec3 finalColor = diffuse * albedo * (1.0 - metalness) + specular;
-      gl_FragColor = vec4(finalColor, 1);
+      gl_FragColor = vec4(finalColor * PI, 1);
       #include <colorspace_fragment>
       #include <tonemapping_fragment>
       #include <dithering_fragment>
