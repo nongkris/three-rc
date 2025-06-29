@@ -276,12 +276,11 @@ const rtMaterial = new THREE.ShaderMaterial({
     };
 
     struct Hit {
-      vec4 color;
+      vec3 color;
     };
 
     bool traceScene(const Ray initialRay, out Hit hit) {
       Ray ray = initialRay;
-      vec3 accumulatedColor = vec3(0);
       vec3 throughput = vec3(1);
       bool hitAnything = false;
 
@@ -300,7 +299,7 @@ const rtMaterial = new THREE.ShaderMaterial({
 
         // On miss, evaluate environment light
         if (!isHit) {
-          accumulatedColor += throughput * getEnvColor(ray.direction);
+          hit.color += throughput * getEnvColor(ray.direction);
           break;
         }
 
@@ -309,7 +308,7 @@ const rtMaterial = new THREE.ShaderMaterial({
         hitAnything = true;
 
         // Accumulate emission
-        accumulatedColor += throughput * material.emissive;
+        hit.color += throughput * material.emissive;
 
         // Skip material evaluation if single bounce (direct lighting)
         if (NUM_BOUNCES == 1) break;
@@ -332,8 +331,6 @@ const rtMaterial = new THREE.ShaderMaterial({
         ray.direction = reflect(ray.direction, normal);
         ray.minDistance = 0.001;
       }
-
-      hit.color = vec4(accumulatedColor, 1);
 
       return hitAnything;
     }
@@ -467,7 +464,7 @@ const rtMaterial = new THREE.ShaderMaterial({
       // Sample cascade N radiance
       vec4 radiance = vec4(0, 0, 0, 1);
       if (isHit) {
-        radiance = hit.color;
+        radiance = vec4(hit.color, 1);
       } else if (cascadeLevel == NUM_CASCADES - 1) {
         radiance = vec4(getEnvColor(rayDir), 1);
       }
