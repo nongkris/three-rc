@@ -78,12 +78,15 @@ const controls = new OrbitControls(camera, renderer.domElement)
 controls.target.set(-0.5092487010358047, 1.097776895374574, -0.3392563821659754)
 controls.update()
 
+const scene = new THREE.Scene()
+
 const gltfLoader = new GLTFLoader()
 const dracoLoader = new DRACOLoader()
 dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.5/')
 gltfLoader.setDRACOLoader(dracoLoader)
 
 const gltf = await gltfLoader.loadAsync('sponza.glb')
+scene.add(gltf.scene)
 
 const geometries = []
 const materials = []
@@ -225,7 +228,7 @@ const rtMaterial = new THREE.ShaderMaterial({
     map: { value: texture },
     materials: { value: materials },
     viewMatrixInverse: { value: camera.matrixWorld },
-    numBounces: { value: 4 },
+    numBounces: { value: 1 },
   },
   vertexShader: /* glsl */ `
     out vec2 vUv;
@@ -463,15 +466,18 @@ const rtMaterial = new THREE.ShaderMaterial({
       bool isHit = traceScene(ray, hit);
 
       // Sample cascade N radiance
-      vec4 radiance = vec4(0, 0, 0, 1);
-      if (isHit) {
-        radiance = vec4(hit.color, 1);
-      } else if (cascadeLevel == NUM_CASCADES - 1) {
-        radiance = vec4(getEnvColor(rayDir), 1);
-      }
+      vec3 radiance = vec3(0, 0, 0);
 
-      // Merge cascade N+1 -> cascade N
-      if (cascadeLevel < NUM_CASCADES - 1) {
+      // Use raytraced color on hit; no need to merge
+      if (isHit) {
+        radiance = hit.color;
+      }
+      // On miss, evaluate sky color (black if not present)
+      else if (cascadeLevel == NUM_CASCADES - 1) {
+        radiance = getEnvColor(rayDir);
+      }
+      // Otherwise, merge cascade N+1 -> cascade N radiance
+      else {
         // Cascade N+1 parameters
         int upperTileSize = probeSpacing * (1 << (cascadeLevel + 1));
         ivec2 upperProbeGridSize = (ivec2(resolution) + upperTileSize - 1) / upperTileSize;
@@ -501,7 +507,6 @@ const rtMaterial = new THREE.ShaderMaterial({
         vec4 bilinearWeights3d = getBilinearWeights(ratio3d);
 
         // Merge 4 probes from cascade N+1
-        vec4 upperRadiance = vec4(0);
         for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
           float probeWeight = bilinearWeights3d[probeIdx];
           if (probeWeight <= 0.0001) continue;
@@ -510,20 +515,13 @@ const rtMaterial = new THREE.ShaderMaterial({
             ivec2 upperRayIndex = dirBase * 2 + getBilinearOffset(dirIdx);
             ivec2 sampleTexel = upperRayIndex * upperProbeGridSize + probeCoords[probeIdx];
             vec2 sampleUV = (vec2(sampleTexel) + 0.5) / resolution;
-            vec4 smpl = texture(cascadeTexture, sampleUV);
-            upperRadiance += smpl * dirWeights[dirIdx] * probeWeight;
+            vec3 smpl = texture(cascadeTexture, sampleUV).rgb;
+            radiance += smpl * dirWeights[dirIdx] * probeWeight;
           }
-        }
-
-        // Carry over occlusion on hit or full radiance on miss
-        if (isHit) {
-          radiance.a *= upperRadiance.a;
-        } else {
-          radiance = upperRadiance;
         }
       }
 
-      gl_FragColor = radiance;
+      gl_FragColor = vec4(radiance, 1);
     }
   `,
 })
@@ -800,7 +798,9 @@ onresize = () => {
 
   NUM_CASCADES = Math.ceil(Math.log(Math.max(width, height), 4))
   for (const cascadeTarget of cascadeTargets) {
-    cascadeTarget.texture.type = THREE.HalfFloatType
+    cascadeTarget.texture.format = 'RGB'
+    cascadeTarget.texture.type = THREE.FloatType
+    cascadeTarget.texture.internalFormat = 'R11F_G11F_B10F'
     cascadeTarget.setSize(width, height)
   }
   rtMaterial.defines.NUM_CASCADES = '' + NUM_CASCADES
@@ -830,22 +830,9 @@ onresize = () => {
 }
 onresize()
 
-controls.addEventListener('change', () => {
-  doRender = true
-  rtMaterial.uniforms.numBounces.value = 1
-})
-
-controls.addEventListener('end', () => {
-  doRender = true
-  rtMaterial.uniforms.numBounces.value = 4
-})
-
 renderer.setAnimationLoop(() => {
-  if (!doRender) return
-  doRender = false
-
   renderer.setRenderTarget(gBufferTarget)
-  renderer.render(gltf.scene, camera)
+  renderer.render(scene, camera)
 
   // Copy initial depth
   renderer.setRenderTarget(hizTarget)
