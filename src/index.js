@@ -775,8 +775,6 @@ let hizTexture = null
 /** @type WebGLFramebuffer */
 let hizFramebuffer = null
 
-let doRender = true
-
 onresize = () => {
   // const dpr = Math.min(2, Math.max(1, devicePixelRatio))
   const dpr = 1
@@ -806,27 +804,25 @@ onresize = () => {
   rtMaterial.defines.NUM_CASCADES = '' + NUM_CASCADES
   rtMaterial.dispose()
 
-  if (hizTexture) gl.deleteTexture(hizTexture)
-  hizTexture = gl.createTexture()
-  gl.bindTexture(gl.TEXTURE_2D, hizTexture)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_NEAREST)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
-  gl.texStorage2D(gl.TEXTURE_2D, NUM_CASCADES, gl.RG32F, width, height)
+  // if (hizTexture) gl.deleteTexture(hizTexture)
+  // hizTexture = gl.createTexture()
+  // gl.bindTexture(gl.TEXTURE_2D, hizTexture)
+  // gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  // gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  // gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_NEAREST)
+  // gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+  // gl.texStorage2D(gl.TEXTURE_2D, NUM_CASCADES, gl.RG32F, width, height)
 
-  if (hizFramebuffer) gl.deleteFramebuffer(hizFramebuffer)
-  hizFramebuffer = gl.createFramebuffer()
-  gl.bindFramebuffer(gl.FRAMEBUFFER, hizFramebuffer)
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hizTexture, 0)
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-  renderer.properties.get(hizTarget.texture).__webglTexture = hizTexture
-  renderer.properties.get(hizTarget).__hasExternalTextures = true
-  renderer.properties.get(hizTarget).__autoAllocateDepthBuffer = false
-  renderer.properties.get(hizTarget).__webglFramebuffer = hizFramebuffer
-  renderer.properties.get(hizTarget).__useDefaultFramebuffer = false
-
-  doRender = true
+  // if (hizFramebuffer) gl.deleteFramebuffer(hizFramebuffer)
+  // hizFramebuffer = gl.createFramebuffer()
+  // gl.bindFramebuffer(gl.FRAMEBUFFER, hizFramebuffer)
+  // gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hizTexture, 0)
+  // gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+  // renderer.properties.get(hizTarget.texture).__webglTexture = hizTexture
+  // renderer.properties.get(hizTarget).__hasExternalTextures = true
+  // renderer.properties.get(hizTarget).__autoAllocateDepthBuffer = false
+  // renderer.properties.get(hizTarget).__webglFramebuffer = hizFramebuffer
+  // renderer.properties.get(hizTarget).__useDefaultFramebuffer = false
 }
 onresize()
 
@@ -835,30 +831,30 @@ renderer.setAnimationLoop(() => {
   renderer.render(scene, camera)
 
   // Copy initial depth
-  renderer.setRenderTarget(hizTarget)
-  hizMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture
-  hizMaterial.uniforms.cascadeLevel.value = 0
-  renderer.render(hizPass, camera)
+  // renderer.setRenderTarget(hizTarget)
+  // hizMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture
+  // hizMaterial.uniforms.cascadeLevel.value = 0
+  // renderer.render(hizPass, camera)
 
   // Build Hi-Z
-  hizMaterial.uniforms.depthTexture.value = hizTarget.texture
-  for (let cascadeLevel = 1; cascadeLevel < NUM_CASCADES - 1; cascadeLevel++) {
-    gl.bindTexture(gl.TEXTURE_2D, hizTexture)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, cascadeLevel - 1)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, cascadeLevel - 1)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hizTexture, cascadeLevel)
+  // hizMaterial.uniforms.depthTexture.value = hizTarget.texture
+  // for (let cascadeLevel = 1; cascadeLevel < NUM_CASCADES - 1; cascadeLevel++) {
+  //   gl.bindTexture(gl.TEXTURE_2D, hizTexture)
+  //   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, cascadeLevel - 1)
+  //   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, cascadeLevel - 1)
+  //   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hizTexture, cascadeLevel)
 
-    // Downsample previous level
-    renderer.setViewport(0, 0, hizTarget.width >> cascadeLevel, hizTarget.height >> cascadeLevel)
-    hizMaterial.uniforms.cascadeLevel.value = cascadeLevel
-    renderer.render(hizPass, camera)
-  }
-  renderer.setViewport(0, 0, hizTarget.width, hizTarget.height)
+  //   // Downsample previous level
+  //   renderer.setViewport(0, 0, hizTarget.width >> cascadeLevel, hizTarget.height >> cascadeLevel)
+  //   hizMaterial.uniforms.cascadeLevel.value = cascadeLevel
+  //   renderer.render(hizPass, camera)
+  // }
+  // renderer.setViewport(0, 0, hizTarget.width, hizTarget.height)
 
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hizTexture, 0)
-  gl.bindTexture(gl.TEXTURE_2D, hizTexture)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, NUM_CASCADES)
+  // gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hizTexture, 0)
+  // gl.bindTexture(gl.TEXTURE_2D, hizTexture)
+  // gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0)
+  // gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, NUM_CASCADES)
 
   rtMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture // TODO: use Hi-Z min/max
   for (let i = NUM_CASCADES - 1; i >= 0; i--) {
