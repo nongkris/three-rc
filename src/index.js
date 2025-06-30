@@ -91,8 +91,9 @@ scene.add(gltf.scene)
 const geometries = []
 const materials = []
 const bitmaps = []
-gltf.scene.updateMatrixWorld()
-gltf.scene.traverse((node) => {
+
+scene.updateMatrixWorld()
+scene.traverse((node) => {
   if (node.isMesh && node.visible) {
     const geometryId = geometries.length
     const geometry = node.geometry.clone()
@@ -117,17 +118,41 @@ gltf.scene.traverse((node) => {
       map: mapIndex,
     })
 
+    // TODO: add ior & anisotropy?
     node.material.onBeforeCompile = (shader) => {
       shader.fragmentShader = shader.fragmentShader
-        .replace('void main', 'layout(location = 1) out vec4 gNormal;layout(location = 2) out vec4 gParams;void main')
+        .replace(
+          'void main',
+          /* glsl */ `
+            layout(location = 1) out vec4 gNormal;
+
+            // https://jcgt.org/published/0003/02/01/paper.pdf
+            vec2 signNotZero(vec2 v) {
+              return vec2((v.x >= 0.0) ? +1.0 : -1.0, (v.y >= 0.0) ? +1.0 : -1.0);
+            }
+            vec2 octEncode(vec3 n) {
+              vec2 p = n.xy * (1.0 / (abs(n.x) + abs(n.y) + abs(n.z)));
+              p = (n.z <= 0.0) ? ((1.0 - abs(p.yx)) * signNotZero(p)) : p;
+              return p * 0.5 + 0.5;
+            }
+            vec3 octDecode(vec2 f) {
+              f = f * 2.0 - 1.0;
+              vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+              if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * signNotZero(n.xy);
+              return normalize(n);
+            }
+
+            void main
+          `,
+        )
         .replace(
           /}\s*$/,
-          `
-            gl_FragColor = diffuseColor;
-            gNormal = vec4(normal * 0.5 + 0.5, ${isEmissive ? 1 : 0});
-            gParams = vec4(roughness, metalness, 0, 0/*anisotropy, ior*/);
-        }
-      `,
+          /* glsl */ `
+              const bool isEmissive = ${isEmissive};
+              gl_FragColor = vec4(diffuseColor.rgb, 0);
+              gNormal = isEmissive ? vec4(0) : vec4(octEncode(normal), metalness, roughness);
+            }
+          `,
         )
     }
   }
@@ -543,7 +568,6 @@ const gatherMaterial = new THREE.ShaderMaterial({
     albedoTexture: { value: null },
     depthTexture: { value: null },
     normalTexture: { value: null },
-    paramsTexture: { value: null },
     resolution: { value: new THREE.Vector2() },
     viewMatrixInverse: { value: camera.matrixWorld },
   },
@@ -562,7 +586,6 @@ const gatherMaterial = new THREE.ShaderMaterial({
     uniform sampler2D albedoTexture;
     uniform sampler2D depthTexture;
     uniform sampler2D normalTexture;
-    uniform sampler2D paramsTexture;
     uniform vec2 resolution;
 
     #include <common>
@@ -660,17 +683,15 @@ const gatherMaterial = new THREE.ShaderMaterial({
       vec2 offset = floor((resolutionPOT - resolution) * 0.5);
       ivec2 texel = ivec2(gl_FragCoord.xy + offset);
       vec2 uv = (vec2(texel) + 0.5) / resolutionPOT;
-
-      vec3 albedo = sRGBTransferOETF(texture(albedoTexture, uv)).rgb;
+      
+      vec4 packedAlbedo = texture(albedoTexture, uv);
       vec4 packedNormal = texture(normalTexture, uv);
-      vec3 normal = normalize((viewMatrixInverse * vec4(packedNormal.rgb * 2.0 - 1.0, 0)).xyz);
-      bool isEmissive = packedNormal.a > 0.0;
 
-      vec4 params = texture(paramsTexture, uv);
-      float roughness = params.r;
-      float metalness = params.g;
-      float anisotropy = params.b;
-      float ior = params.a;
+      bool isEmissive = dot(packedNormal, packedNormal) < 1e-7;
+      vec3 albedo = sRGBTransferOETF(vec4(packedAlbedo.rgb, 1)).rgb;
+      vec3 normal = normalize((viewMatrixInverse * vec4(octDecode(packedNormal.rg), 0)).xyz);
+      float metalness = packedNormal.b;
+      float roughness = packedNormal.a;
 
       float currentDepth = linearizeDepth(textureLod(depthTexture, uv, 0.0).r);
 
@@ -682,7 +703,8 @@ const gatherMaterial = new THREE.ShaderMaterial({
       getBilinearSamples(probeCoord, bilinearWeights, probeBase);
 
       // BRDF params
-      float dielectricF0 = pow(ior - 1.0, 2.0) / pow(ior + 1.0, 2.0);
+      // float dielectricF0 = pow(ior - 1.0, 2.0) / pow(ior + 1.0, 2.0);
+      const float dielectricF0 = 0.04;
       vec3 F0 = mix(vec3(dielectricF0), albedo, metalness);
 
       vec3 N = normal;
@@ -754,7 +776,13 @@ const gatherPass = new THREE.Mesh(undefined, gatherMaterial)
 gatherPass.geometry.setDrawRange(0, 3)
 gatherPass.frustumCulled = false
 
-const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 3, samples: 8 })
+const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, samples: 8, type: THREE.HalfFloatType })
+gBufferTarget.textures[0].type = THREE.FloatType
+gBufferTarget.textures[0].format = 'RGB'
+gBufferTarget.textures[0].internalFormat = 'R11F_G11F_B10F'
+gBufferTarget.textures[1].type = THREE.UnsignedByteType
+gBufferTarget.textures[1].format = 'RGBA'
+gBufferTarget.textures[1].internalFormat = null
 gBufferTarget.depthTexture = new THREE.DepthTexture(0, 0)
 gBufferTarget.depthTexture.type = THREE.FloatType
 
@@ -868,7 +896,6 @@ renderer.setAnimationLoop(() => {
   renderer.setRenderTarget(null)
   gatherMaterial.uniforms.albedoTexture.value = gBufferTarget.textures[0]
   gatherMaterial.uniforms.normalTexture.value = gBufferTarget.textures[1]
-  gatherMaterial.uniforms.paramsTexture.value = gBufferTarget.textures[2]
   gatherMaterial.uniforms.depthTexture.value = gBufferTarget.depthTexture // TODO: use Hi-Z min/max
   gatherMaterial.uniforms.radianceTexture.value = cascadeTargets[1].texture
   renderer.render(gatherPass, camera)
