@@ -471,6 +471,7 @@ const rcMaterial = new THREE.ShaderMaterial({
 
         vec2 rayInterval = bounce == 0 ? vec2(ray.minDistance, ray.maxDistance) : vec2(0, INFINITY);
         bool isHit = bvhIntersectFirstHitInterval(bvh, rayPosition, ray.direction, rayInterval, faceIndices, faceNormal, barycoord, side, dist);
+        if (dist > ray.maxDistance) break;
 
         // On miss, evaluate environment light
         if (!isHit) {
