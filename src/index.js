@@ -301,6 +301,7 @@ const rtMaterial = new THREE.ShaderMaterial({
     struct Ray {
       vec3 origin;
       vec3 direction;
+      vec2 interval;
       float minDistance;
       float maxDistance;
     };
@@ -309,8 +310,142 @@ const rtMaterial = new THREE.ShaderMaterial({
       vec3 color;
     };
 
-    bool traceScene(const Ray initialRay, out Hit hit) {
-      Ray ray = initialRay;
+    // Modified to support min/max ray interval. Min is ignored to avoid misses with multi-bounce tracing.
+    // https://github.com/gkjohnson/three-mesh-bvh/blob/master/src/gpu/glsl/bvh_ray_functions.glsl.js
+    bool intersectTrianglesInterval(
+      // geometry info and triangle range
+      sampler2D positionAttr, usampler2D indexAttr, uint offset, uint count,
+
+      // ray
+      vec3 rayOrigin, vec3 rayDirection, vec2 rayInterval,
+
+      // outputs
+      inout float minDistance, inout uvec4 faceIndices, inout vec3 faceNormal, inout vec3 barycoord,
+      inout float side, inout float dist
+    ) {
+
+      bool found = false;
+      vec3 localBarycoord, localNormal;
+      float localDist, localSide;
+      for ( uint i = offset, l = offset + count; i < l; i ++ ) {
+
+        uvec3 indices = uTexelFetch1D( indexAttr, i ).xyz;
+        vec3 a = texelFetch1D( positionAttr, indices.x ).rgb;
+        vec3 b = texelFetch1D( positionAttr, indices.y ).rgb;
+        vec3 c = texelFetch1D( positionAttr, indices.z ).rgb;
+
+        if (
+          intersectsTriangle( rayOrigin, rayDirection, a, b, c, localBarycoord, localNormal, localDist, localSide )
+          && localDist < minDistance
+          && localDist < rayInterval.y
+        ) {
+
+          found = true;
+          minDistance = localDist;
+
+          faceIndices = uvec4( indices.xyz, i );
+          faceNormal = localNormal;
+
+          side = localSide;
+          barycoord = localBarycoord;
+          dist = localDist;
+
+        }
+
+      }
+
+      return found;
+
+    }
+    // use a macro to hide the fact that we need to expand the struct into separate fields
+    #define\
+      bvhIntersectFirstHitInterval(\
+        bvh,\
+        rayOrigin, rayDirection, rayInterval, faceIndices, faceNormal, barycoord, side, dist\
+      )\
+      _bvhIntersectFirstHitInterval(\
+        bvh.position, bvh.index, bvh.bvhBounds, bvh.bvhContents,\
+        rayOrigin, rayDirection, rayInterval, faceIndices, faceNormal, barycoord, side, dist\
+      )
+    bool _bvhIntersectFirstHitInterval(
+      // bvh info
+      sampler2D bvh_position, usampler2D bvh_index, sampler2D bvh_bvhBounds, usampler2D bvh_bvhContents,
+
+      // ray
+      vec3 rayOrigin, vec3 rayDirection, vec2 rayInterval,
+
+      // output variables split into separate variables due to output precision
+      inout uvec4 faceIndices, inout vec3 faceNormal, inout vec3 barycoord,
+      inout float side, inout float dist
+    ) {
+
+      // stack needs to be twice as long as the deepest tree we expect because
+      // we push both the left and right child onto the stack every traversal
+      int ptr = 0;
+      uint stack[ BVH_STACK_DEPTH ];
+      stack[ 0 ] = 0u;
+
+      float triangleDistance = INFINITY;
+      bool found = false;
+      while ( ptr > - 1 && ptr < BVH_STACK_DEPTH ) {
+
+        uint currNodeIndex = stack[ ptr ];
+        ptr --;
+
+        // check if we intersect the current bounds
+        float boundsHitDistance;
+        if (
+          ! intersectsBVHNodeBounds( rayOrigin, rayDirection, bvh_bvhBounds, currNodeIndex, boundsHitDistance )
+          || boundsHitDistance > triangleDistance
+          || boundsHitDistance > rayInterval.y
+        ) {
+
+          continue;
+
+        }
+
+        uvec2 boundsInfo = uTexelFetch1D( bvh_bvhContents, currNodeIndex ).xy;
+        bool isLeaf = bool( boundsInfo.x & 0xffff0000u );
+
+        if ( isLeaf ) {
+
+          uint count = boundsInfo.x & 0x0000ffffu;
+          uint offset = boundsInfo.y;
+
+          found = intersectTrianglesInterval(
+            bvh_position, bvh_index, offset, count,
+            rayOrigin, rayDirection, rayInterval, triangleDistance,
+            faceIndices, faceNormal, barycoord, side, dist
+          ) || found;
+
+        } else {
+
+          uint leftIndex = currNodeIndex + 1u;
+          uint splitAxis = boundsInfo.x & 0x0000ffffu;
+          uint rightIndex = boundsInfo.y;
+
+          bool leftToRight = rayDirection[ splitAxis ] >= 0.0;
+          uint c1 = leftToRight ? leftIndex : rightIndex;
+          uint c2 = leftToRight ? rightIndex : leftIndex;
+
+          // set c2 in the stack so we traverse it later. We need to keep track of a pointer in
+          // the stack while we traverse. The second pointer added is the one that will be
+          // traversed first
+          ptr ++;
+          stack[ ptr ] = c2;
+
+          ptr ++;
+          stack[ ptr ] = c1;
+
+        }
+
+      }
+
+      return found;
+
+    }
+
+    bool traceScene(inout Ray ray, out Hit hit) {
       vec3 throughput = vec3(1);
       bool hitAnything = false;
 
@@ -323,8 +458,8 @@ const rtMaterial = new THREE.ShaderMaterial({
         float side = 1.0;
         float dist = 0.0;
 
-        bool isHit = bvhIntersectFirstHit(bvh, rayPosition, ray.direction, faceIndices, faceNormal, barycoord, side, dist);
-        if (dist > ray.maxDistance) break;
+        vec2 rayInterval = bounce == 0 ? vec2(ray.minDistance, ray.maxDistance) : vec2(0, INFINITY);
+        bool isHit = bvhIntersectFirstHitInterval(bvh, rayPosition, ray.direction, rayInterval, faceIndices, faceNormal, barycoord, side, dist);
 
         // On miss, evaluate environment light
         if (!isHit) {
@@ -683,7 +818,7 @@ const gatherMaterial = new THREE.ShaderMaterial({
       vec2 offset = floor((resolutionPOT - resolution) * 0.5);
       ivec2 texel = ivec2(gl_FragCoord.xy + offset);
       vec2 uv = (vec2(texel) + 0.5) / resolutionPOT;
-      
+
       vec4 packedAlbedo = texture(albedoTexture, uv);
       vec4 packedNormal = texture(normalTexture, uv);
 
