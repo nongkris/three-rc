@@ -741,7 +741,18 @@ const rcMaterial = new THREE.ShaderMaterial({
       float metalness = packedNormal.b;
       float roughness = packedNormal.a;
 
-      float currentDepth = linearizeDepth(textureLod(depthTexture, uv, 0.0).r);
+      #ifdef USE_REVERSEDEPTHBUF
+        const float BACKGROUND_DEPTH = 0.0;
+      #else
+        const float BACKGROUND_DEPTH = 1.0;
+      #endif
+
+      float currentDepth = textureLod(depthTexture, uv, 0.0).r;
+      if (currentDepth == BACKGROUND_DEPTH) {
+        discard;
+        return;
+      }
+      currentDepth = linearizeDepth(currentDepth);
 
       // Bilinear samples
       vec2 probeGridSize = resolutionPOT * 0.25;
