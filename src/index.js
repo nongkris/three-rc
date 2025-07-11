@@ -305,7 +305,7 @@ const rcMaterial = new THREE.ShaderMaterial({
     #include <dithering_pars_fragment>
 
     vec3 getEnvColor(vec3 rayDir) {
-      const vec3 sunColor = vec3(0.7, 0.8, 1.0) * acos(-1.0) * 4.0;
+      const vec3 sunColor = vec3(0.7, 0.8, 1.0) * 300.0;
       return sunColor * (1.0 - rayDir.y * 0.5);
     }
 
@@ -754,44 +754,48 @@ const rcMaterial = new THREE.ShaderMaterial({
       }
       currentDepth = linearizeDepth(currentDepth);
 
+      if (isEmissive) {
+        gl_FragColor = vec4(albedo * PI, 1);
+        #include <colorspace_fragment>
+        #include <tonemapping_fragment>
+        #include <dithering_fragment>
+        return;
+      }
+
       // Bilinear samples
       vec2 probeGridSize = resolutionPOT * 0.25;
-      vec2 probeCoord = uv * (resolutionPOT * 0.25) - 0.5;
+      vec2 probeCoord = uv * probeGridSize - 0.5;
       ivec2 probeBase = ivec2(floor(probeCoord));
       vec4 bilinearWeights;
       getBilinearSamples(probeCoord, bilinearWeights, probeBase);
 
       // BRDF params
-      // float dielectricF0 = pow(ior - 1.0, 2.0) / pow(ior + 1.0, 2.0);
-      const float dielectricF0 = 0.04;
+      const float ior = 1.5; // TODO: pack ior/anisotropy in gbuffer
+      const float dielectricF0 = pow(ior - 1.0, 2.0) / pow(ior + 1.0, 2.0);
       vec3 F0 = mix(vec3(dielectricF0), albedo, metalness);
 
       vec3 N = normal;
       vec3 V = normalize(viewMatrixInverse[3].xyz - getWorldPosition(uv, currentDepth));
 
-      // Gather probe lighting
-      vec3 diffuse = vec3(0);
-      vec3 specular = vec3(0);
+      // Gather probe radiance
+      vec3 radiance = vec3(0);
 
       for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
-        ivec2 probeCoord = clamp(ivec2(probeBase) + getBilinearOffset(probeIdx), ivec2(0), ivec2(probeGridSize) - 1);
+        ivec2 probeBaseCoord = clamp(ivec2(probeBase) + getBilinearOffset(probeIdx), ivec2(0), ivec2(probeGridSize) - 1);
 
-        vec3 accumulatedDiffuse = vec3(0);
-        vec3 accumulatedSpecular = vec3(0);
+        vec3 probeRadiance = vec3(0);
         float cosineWeight = 0.0;
 
         const int probeTileSize = 4;
         for (int directionIndex = 0; directionIndex < (probeTileSize * probeTileSize); directionIndex++) {
-          // Direction params
+          // Sample probe contribution
           ivec2 dirXY = ivec2(directionIndex % probeTileSize, directionIndex / probeTileSize);
           vec2 dirUV =  (vec2(dirXY) + 0.5) / float(probeTileSize);
-
-          // Sample emission in direction
-          ivec2 sampleCoord = dirXY * ivec2(probeGridSize) + probeCoord;
+          ivec2 sampleCoord = dirXY * ivec2(probeGridSize) + probeBaseCoord;
           vec2 sampleUV = (vec2(sampleCoord) + 0.5) / vec2(probeGridSize * float(probeTileSize));
-          vec3 sampleColor = isEmissive ? albedo : texture(cascadeTexture, sampleUV).rgb;
+          vec3 sampleColor = texture(cascadeTexture, sampleUV).rgb;
 
-          // Sample BRDF in probe direction
+          // Evaluate BRDF in probe direction
           vec3 L = octDecode(dirUV);
           vec3 H = normalize(V + L);
 
@@ -806,23 +810,21 @@ const rcMaterial = new THREE.ShaderMaterial({
           float V_G = V_SmithGGXCorrelated(NoV, NoL, alpha);
           vec3 F = F_Schlick(LoH, F0);
 
-          vec3 Fr = D * V_G * F;
+          vec3 specular = D * V_G * F;
+          vec3 diffuse = albedo * (1.0 - metalness);
+
+          probeRadiance += (specular + diffuse) * Fd_Lambert * NoL * sampleColor;
 
           // TODO: octrahedral rays are not equal area and create bias in some directions (e.g., Cornell Box)
           // float cosTheta = computeCosineWeight(dirXY, normal, probeTileSize);
-
           float cosTheta = NoL;
-          accumulatedDiffuse += sampleColor * Fd_Lambert * cosTheta;
-          accumulatedSpecular += sampleColor * Fr * NoL;
           cosineWeight += cosTheta;
         }
 
-        diffuse += (accumulatedDiffuse / cosineWeight) * bilinearWeights[probeIdx];
-        specular += accumulatedSpecular * bilinearWeights[probeIdx];
+        radiance += (probeRadiance / cosineWeight) * bilinearWeights[probeIdx];
       }
 
-      vec3 finalColor = diffuse * albedo * (1.0 - metalness) + specular;
-      gl_FragColor = vec4(finalColor * PI, 1);
+      gl_FragColor = vec4(radiance, 1);
       #include <colorspace_fragment>
       #include <tonemapping_fragment>
       #include <dithering_fragment>
