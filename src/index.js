@@ -80,6 +80,13 @@ controls.update()
 
 const scene = new THREE.Scene()
 
+const cube = new THREE.Mesh(
+  new THREE.BoxGeometry(),
+  new THREE.MeshStandardMaterial({ emissive: 0xffffff, emissiveIntensity: 30 }),
+)
+cube.position.y = 0.5
+scene.add(cube)
+
 const gltfLoader = new GLTFLoader()
 const dracoLoader = new DRACOLoader()
 dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.5/')
@@ -148,9 +155,16 @@ scene.traverse((node) => {
         .replace(
           /}\s*$/,
           /* glsl */ `
-              const bool isEmissive = ${isEmissive};
-              gl_FragColor = vec4(diffuseColor.rgb, 0);
-              gNormal = isEmissive ? vec4(0) : vec4(octEncode(normal), metalness, roughness);
+              #define isEmissive ${isEmissive ? 1 : 0}
+
+              #if isEmissive == 1
+                gl_FragColor = vec4(totalEmissiveRadiance, 0);
+                gNormal = vec4(octEncode(normal), 0, 0);
+              #else
+                gl_FragColor = vec4(diffuseColor.rgb, 0);
+                gNormal = vec4(octEncode(normal), metalness, roughness);
+              #endif
+
             }
           `,
         )
@@ -304,9 +318,43 @@ const rcMaterial = new THREE.ShaderMaterial({
     #include <common>
     #include <dithering_pars_fragment>
 
+    // https://jcgt.org/published/0003/02/01/paper.pdf
+    vec2 signNotZero(vec2 v) {
+      return vec2((v.x >= 0.0) ? +1.0 : -1.0, (v.y >= 0.0) ? +1.0 : -1.0);
+    }
+    vec2 octEncode(vec3 n) {
+      vec2 p = n.xy * (1.0 / (abs(n.x) + abs(n.y) + abs(n.z)));
+      p = (n.z <= 0.0) ? ((1.0 - abs(p.yx)) * signNotZero(p)) : p;
+      return p * 0.5 + 0.5;
+    }
+    vec3 octDecode(vec2 f) {
+      f = f * 2.0 - 1.0;
+      vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+      if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * signNotZero(n.xy);
+      return normalize(n);
+    }
+
+    // https://twitter.com/SebAaltonen/status/1772577195338113454
+    float linearizeDepth(float depth) {
+      #ifndef USE_REVERSEDEPTHBUF
+        depth = depth * 2.0 - 1.0;
+      #endif
+      return -projectionMatrix[3][2] / (projectionMatrix[2][2] + depth);
+    }
+    vec3 getViewPosition(vec2 uv, float viewZ) {
+      vec2 halfTanFov = 1.0 / vec2(projectionMatrix[0][0], projectionMatrix[1][1]);
+      return vec3(-halfTanFov * (uv * 2.0 - 1.0) * viewZ, viewZ);
+    }
+    vec3 getWorldPosition(vec2 uv, float viewZ) {
+      const float depthBias = 0.98; // 0.98 | 0.9993 | 0.996
+      vec3 viewPosition = getViewPosition(uv, viewZ);
+      return (viewMatrixInverse * vec4(viewPosition * depthBias, 1)).xyz;
+    }
+
     vec3 getEnvColor(vec3 rayDir) {
-      const vec3 sunColor = vec3(0.7, 0.8, 1.0) * 300.0;
-      return sunColor * (1.0 - rayDir.y * 0.5);
+      return vec3(0);
+      // const vec3 sunColor = vec3(0.7, 0.8, 1.0) * 300.0;
+      // return sunColor * (1.0 - rayDir.y * 0.5);
     }
 
     struct Ray {
@@ -511,37 +559,36 @@ const rcMaterial = new THREE.ShaderMaterial({
       return hitAnything;
     }
 
-    // https://jcgt.org/published/0003/02/01/paper.pdf
-    vec2 signNotZero(vec2 v) {
-      return vec2((v.x >= 0.0) ? +1.0 : -1.0, (v.y >= 0.0) ? +1.0 : -1.0);
-    }
-    vec2 octEncode(vec3 n) {
-      vec2 p = n.xy * (1.0 / (abs(n.x) + abs(n.y) + abs(n.z)));
-      p = (n.z <= 0.0) ? ((1.0 - abs(p.yx)) * signNotZero(p)) : p;
-      return p * 0.5 + 0.5;
-    }
-    vec3 octDecode(vec2 f) {
-      f = f * 2.0 - 1.0;
-      vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
-      if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * signNotZero(n.xy);
-      return normalize(n);
-    }
+    bool traceSceneScreenspace(inout Ray ray, out Hit hit) {
+      int steps = 16 << cascadeLevel;
+      float stepSize = (ray.maxDistance - ray.minDistance) / float(steps);
 
-    // https://twitter.com/SebAaltonen/status/1772577195338113454
-    float linearizeDepth(float depth) {
-      #ifndef USE_REVERSEDEPTHBUF
-        depth = depth * 2.0 - 1.0;
-      #endif
-      return -projectionMatrix[3][2] / (projectionMatrix[2][2] + depth);
-    }
-    vec3 getViewPosition(vec2 uv, float viewZ) {
-      vec2 halfTanFov = 1.0 / vec2(projectionMatrix[0][0], projectionMatrix[1][1]);
-      return vec3(-halfTanFov * (uv * 2.0 - 1.0) * viewZ, viewZ);
-    }
-    vec3 getWorldPosition(vec2 uv, float viewZ) {
-      const float depthBias = 0.98; // 0.98 | 0.9993 | 0.996
-      vec3 viewPosition = getViewPosition(uv, viewZ);
-      return (viewMatrixInverse * vec4(viewPosition * depthBias, 1)).xyz;
+      for (int i = 0; i < steps; i++) {
+        float dist = ray.minDistance + stepSize * float(i);
+        vec3 rayPosition = ray.origin + ray.direction * dist;
+
+        vec4 clip = projectionMatrix * inverse(viewMatrixInverse) * vec4(rayPosition, 1);
+        vec3 ndc = clip.xyz / clip.w;
+
+        vec2 uv = ndc.xy * 0.5 + 0.5;
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return true;
+
+        float sceneDepth = texture(depthTexture, uv).r;
+        float rayDepth = ndc.z;
+
+        if (sceneDepth >= rayDepth) {
+          vec4 packedAlbedo = texture(albedoTexture, uv);
+          vec4 packedNormal = texture(normalTexture, uv);
+
+          // TODO: decode normal for multi-bounce
+          bool isEmissive = dot(packedNormal.ba, packedNormal.ba) < 1e-7;
+          if (isEmissive) hit.color = packedAlbedo.rgb;
+
+          return true;
+        }
+      }
+
+      return false;
     }
 
     // https://www.shadertoy.com/view/4XXSWS
@@ -666,7 +713,8 @@ const rcMaterial = new THREE.ShaderMaterial({
       ray.maxDistance = intervalRange.y;
 
       Hit hit;
-      bool isHit = traceScene(ray, hit);
+      // bool isHit = traceScene(ray, hit);
+      bool isHit = traceSceneScreenspace(ray, hit);
 
       // Sample cascade N radiance
       vec3 radiance = vec3(0, 0, 0);
@@ -735,11 +783,11 @@ const rcMaterial = new THREE.ShaderMaterial({
       vec4 packedAlbedo = texture(albedoTexture, uv);
       vec4 packedNormal = texture(normalTexture, uv);
 
-      bool isEmissive = dot(packedNormal, packedNormal) < 1e-7;
+      bool isEmissive = dot(packedNormal.ba, packedNormal.ba) < 1e-7;
       vec3 albedo = sRGBTransferOETF(vec4(packedAlbedo.rgb, 1)).rgb;
       vec3 normal = normalize((viewMatrixInverse * vec4(octDecode(packedNormal.rg), 0)).xyz);
-      float metalness = packedNormal.b;
-      float roughness = packedNormal.a;
+      float metalness = isEmissive ? 0.0 : packedNormal.b;
+      float roughness = isEmissive ? 1.0 : packedNormal.a;
 
       #ifdef USE_REVERSEDEPTHBUF
         const float BACKGROUND_DEPTH = 0.0;
@@ -753,14 +801,6 @@ const rcMaterial = new THREE.ShaderMaterial({
         return;
       }
       currentDepth = linearizeDepth(currentDepth);
-
-      if (isEmissive) {
-        gl_FragColor = vec4(albedo * PI, 1);
-        #include <colorspace_fragment>
-        #include <tonemapping_fragment>
-        #include <dithering_fragment>
-        return;
-      }
 
       // Bilinear samples
       vec2 probeGridSize = resolutionPOT * 0.25;
@@ -793,7 +833,7 @@ const rcMaterial = new THREE.ShaderMaterial({
           vec2 dirUV =  (vec2(dirXY) + 0.5) / float(probeTileSize);
           ivec2 sampleCoord = dirXY * ivec2(probeGridSize) + probeBaseCoord;
           vec2 sampleUV = (vec2(sampleCoord) + 0.5) / vec2(probeGridSize * float(probeTileSize));
-          vec3 sampleColor = texture(cascadeTexture, sampleUV).rgb;
+          vec3 sampleColor = isEmissive ? albedo : texture(cascadeTexture, sampleUV).rgb;
 
           // Evaluate BRDF in probe direction
           vec3 L = octDecode(dirUV);
