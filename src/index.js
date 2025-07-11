@@ -581,7 +581,7 @@ const rcMaterial = new THREE.ShaderMaterial({
           vec4 packedNormal = texture(normalTexture, uv);
 
           // TODO: decode normal for multi-bounce
-          bool isEmissive = dot(packedNormal.ba, packedNormal.ba) < 1e-7;
+          bool isEmissive = dot(packedNormal.ba, packedNormal.ba) < 1.0;
           if (isEmissive) hit.color = packedAlbedo.rgb;
 
           return true;
@@ -783,7 +783,7 @@ const rcMaterial = new THREE.ShaderMaterial({
       vec4 packedAlbedo = texture(albedoTexture, uv);
       vec4 packedNormal = texture(normalTexture, uv);
 
-      bool isEmissive = dot(packedNormal.ba, packedNormal.ba) < 1e-7;
+      bool isEmissive = dot(packedNormal.ba, packedNormal.ba) < 1.0;
       vec3 albedo = sRGBTransferOETF(vec4(packedAlbedo.rgb, 1)).rgb;
       vec3 normal = normalize((viewMatrixInverse * vec4(octDecode(packedNormal.rg), 0)).xyz);
       float metalness = isEmissive ? 0.0 : packedNormal.b;
@@ -917,8 +917,8 @@ let hizTexture = null
 let hizFramebuffer = null
 
 onresize = () => {
-  // const dpr = Math.min(2, Math.max(1, devicePixelRatio))
-  const dpr = 1
+  const dpr = Math.min(2, Math.max(1, devicePixelRatio))
+  // const dpr = 1
 
   renderer.setSize(innerWidth, innerHeight)
   renderer.setPixelRatio(dpr)
