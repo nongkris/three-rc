@@ -82,7 +82,7 @@ const scene = new THREE.Scene()
 
 const cube = new THREE.Mesh(
   new THREE.BoxGeometry(),
-  new THREE.MeshStandardMaterial({ emissive: 0xffffff, emissiveIntensity: 30 }),
+  new THREE.MeshStandardMaterial({ emissive: 0xffffff, emissiveIntensity: 10 }),
 )
 cube.position.y = 0.5
 scene.add(cube)
@@ -353,7 +353,7 @@ const rcMaterial = new THREE.ShaderMaterial({
 
     vec3 getEnvColor(vec3 rayDir) {
       return vec3(0);
-      // const vec3 sunColor = vec3(0.7, 0.8, 1.0) * 300.0;
+      // const vec3 sunColor = vec3(0.7, 0.8, 1.0) * 100.0;
       // return sunColor * (1.0 - rayDir.y * 0.5);
     }
 
@@ -851,9 +851,9 @@ const rcMaterial = new THREE.ShaderMaterial({
           vec3 F = F_Schlick(LoH, F0);
 
           vec3 specular = D * V_G * F;
-          vec3 diffuse = albedo * (1.0 - metalness);
+          vec3 diffuse = albedo * Fd_Lambert * (1.0 - metalness);
 
-          probeRadiance += (specular + diffuse) * Fd_Lambert * NoL * sampleColor;
+          probeRadiance += (specular + diffuse) * NoL * sampleColor;
 
           // TODO: octrahedral rays are not equal area and create bias in some directions (e.g., Cornell Box)
           // float cosTheta = computeCosineWeight(dirXY, normal, probeTileSize);
