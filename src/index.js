@@ -10,6 +10,7 @@ import {
   BVHShaderGLSL,
   SAH,
 } from 'three-mesh-bvh'
+import raymarch from './raymarch.glsl?raw'
 
 function mergeGeometries(geometries) {
   let count = 0
@@ -559,36 +560,32 @@ const rcMaterial = new THREE.ShaderMaterial({
       return hitAnything;
     }
 
+    #define projectionViewMatrix (projectionMatrix * inverse(viewMatrixInverse))
+    ${raymarch}
+
     bool traceSceneScreenspace(inout Ray ray, out Hit hit) {
-      int steps = 16 << cascadeLevel;
-      float stepSize = (ray.maxDistance - ray.minDistance) / float(steps);
+      DepthRayMarch raymarch = depth_ray_march_new_from_depth(resolutionPOT);
+      raymarch.ray_start_cs = position_world_to_ndc(ray.origin + ray.direction * ray.minDistance);
+      raymarch.ray_end_cs = position_world_to_ndc(ray.origin + ray.direction * ray.maxDistance);
+      raymarch.linear_steps = 16u;
+      raymarch.bisection_steps = 4u;
+      raymarch.use_secant = true;
+      raymarch.depth_thickness_linear_z = intervalLength;
+      raymarch.jitter = 1.0;
+      raymarch.march_behind_surfaces = true;
+      raymarch.use_sloppy_march = true;
 
-      for (int i = 0; i < steps; i++) {
-        float dist = ray.minDistance + stepSize * float(i);
-        vec3 rayPosition = ray.origin + ray.direction * dist;
+      DepthRayMarchResult raymarch_result = depth_ray_march_march(raymarch);
+      if (raymarch_result.hit) {
+        vec4 packedAlbedo = texture(albedoTexture, raymarch_result.hit_uv);
+        vec4 packedNormal = texture(normalTexture, raymarch_result.hit_uv);
 
-        vec4 clip = projectionMatrix * inverse(viewMatrixInverse) * vec4(rayPosition, 1);
-        vec3 ndc = clip.xyz / clip.w;
-
-        vec2 uv = ndc.xy * 0.5 + 0.5;
-        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return true;
-
-        float sceneDepth = texture(depthTexture, uv).r;
-        float rayDepth = ndc.z;
-
-        if (sceneDepth >= rayDepth) {
-          vec4 packedAlbedo = texture(albedoTexture, uv);
-          vec4 packedNormal = texture(normalTexture, uv);
-
-          // TODO: decode normal for multi-bounce
-          bool isEmissive = dot(packedNormal.ba, packedNormal.ba) < 1.0;
-          if (isEmissive) hit.color = packedAlbedo.rgb;
-
-          return true;
-        }
+        // TODO: multi-bounce
+        bool isEmissive = dot(packedNormal.ba, packedNormal.ba) < 1.0;
+        if (isEmissive) hit.color = packedAlbedo.rgb;
       }
 
-      return false;
+      return raymarch_result.hit;
     }
 
     // https://www.shadertoy.com/view/4XXSWS
