@@ -72,21 +72,174 @@ document.body.appendChild(renderer.domElement)
 
 THREE.Texture.DEFAULT_ANISOTROPY = renderer.capabilities.getMaxAnisotropy()
 
-const camera = new THREE.PerspectiveCamera(75)
-camera.position.set(-0.8706605684028507, 2.2165019092459364, 3.070496327098717)
+const camera = new THREE.PerspectiveCamera(45)
+camera.position.set(-15.243219016806629, 11.34248093238367, 15.704581339990346)
 
 const controls = new OrbitControls(camera, renderer.domElement)
-controls.target.set(-0.5092487010358047, 1.097776895374574, -0.3392563821659754)
+controls.target.set(-0.6875849686006049, 0.5045234945893274, -0.09662569895990651)
 controls.update()
 
 const scene = new THREE.Scene()
 
-const cube = new THREE.Mesh(
-  new THREE.BoxGeometry(),
-  new THREE.MeshStandardMaterial({ emissive: 0xffffff, emissiveIntensity: 10 }),
+const floor0 = new THREE.Mesh(
+  new THREE.PlaneGeometry(10, 10),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.1, roughness: 0.2 }),
 )
-cube.position.y = 0.5
-scene.add(cube)
+floor0.rotation.x = Math.PI / -2
+floor0.position.y = -0.5
+floor0.position.x = 5
+floor0.position.z = 5
+scene.add(floor0)
+
+const floor1 = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), new THREE.MeshStandardMaterial({ color: 0x808080 }))
+floor1.rotation.x = Math.PI / -2
+floor1.position.y = -0.5
+floor1.position.x = -5
+floor1.position.z = 5
+scene.add(floor1)
+
+const floor2 = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), new THREE.MeshStandardMaterial({ color: 0x808080 }))
+floor2.rotation.x = Math.PI / -2
+floor2.position.y = -0.5
+floor2.position.x = 5
+floor2.position.z = -5
+scene.add(floor2)
+
+const floor3 = new THREE.Mesh(
+  new THREE.PlaneGeometry(10, 10),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.1, roughness: 0.6 }),
+)
+floor3.rotation.x = Math.PI / -2
+floor3.position.y = -0.5
+floor3.position.x = -5
+floor3.position.z = -5
+scene.add(floor3)
+
+const corner = new THREE.Mesh(
+  new THREE.BoxGeometry(),
+  new THREE.MeshStandardMaterial({ emissive: 0x00ff00, emissiveIntensity: 10 }),
+)
+corner.position.x = -9.5
+corner.position.z = -11.0
+scene.add(corner)
+
+const overhead = new THREE.Mesh(
+  new THREE.PlaneGeometry(8, 20),
+  new THREE.MeshStandardMaterial({ emissive: 0xffffff, emissiveIntensity: 8, side: THREE.DoubleSide }),
+)
+overhead.position.y = 8
+overhead.rotation.x = Math.PI / 2
+scene.add(overhead)
+
+const emissiveLeft = new THREE.Mesh(
+  new THREE.BoxGeometry(1, 1, 12),
+  new THREE.MeshStandardMaterial({ emissive: 0xffffff, emissiveIntensity: 6 }),
+)
+emissiveLeft.position.x = -6
+scene.add(emissiveLeft)
+
+const emissiveRight = new THREE.Mesh(
+  new THREE.BoxGeometry(1, 1, 12),
+  new THREE.MeshStandardMaterial({ emissive: 0xffffff, emissiveIntensity: 6 }),
+)
+emissiveRight.position.x = 6
+scene.add(emissiveRight)
+
+const metalSphere0 = new THREE.Mesh(
+  new THREE.SphereGeometry(0.5),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 1.0, roughness: 0.1 }),
+)
+metalSphere0.position.x = 2
+metalSphere0.position.z = -3.75
+scene.add(metalSphere0)
+
+const metalSphere1 = new THREE.Mesh(
+  new THREE.SphereGeometry(0.5),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 1.0, roughness: 0.2 }),
+)
+metalSphere1.position.x = 2
+metalSphere1.position.z = -2.25
+scene.add(metalSphere1)
+
+const metalSphere2 = new THREE.Mesh(
+  new THREE.SphereGeometry(0.5),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 1.0, roughness: 0.4 }),
+)
+metalSphere2.position.x = 2
+metalSphere2.position.z = -0.75
+scene.add(metalSphere2)
+
+const metalSphere3 = new THREE.Mesh(
+  new THREE.SphereGeometry(0.5),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 1.0, roughness: 0.6 }),
+)
+metalSphere3.position.x = 2
+metalSphere3.position.z = 0.75
+scene.add(metalSphere3)
+
+const metalSphere4 = new THREE.Mesh(
+  new THREE.SphereGeometry(0.5),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 1.0, roughness: 0.8 }),
+)
+metalSphere4.position.x = 2
+metalSphere4.position.z = 2.25
+scene.add(metalSphere4)
+
+const metalSphere5 = new THREE.Mesh(
+  new THREE.SphereGeometry(0.5),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 1.0, roughness: 1.0 }),
+)
+metalSphere5.position.x = 2
+metalSphere5.position.z = 3.75
+scene.add(metalSphere5)
+
+const dielectricSphere0 = new THREE.Mesh(
+  new THREE.SphereGeometry(0.5),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.0, roughness: 0.1 }),
+)
+dielectricSphere0.position.x = -2
+dielectricSphere0.position.z = -3.75
+scene.add(dielectricSphere0)
+
+const dielectricSphere1 = new THREE.Mesh(
+  new THREE.SphereGeometry(0.5),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.0, roughness: 0.2 }),
+)
+dielectricSphere1.position.x = -2
+dielectricSphere1.position.z = -2.25
+scene.add(dielectricSphere1)
+
+const dielectricSphere2 = new THREE.Mesh(
+  new THREE.SphereGeometry(0.5),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.0, roughness: 0.4 }),
+)
+dielectricSphere2.position.x = -2
+dielectricSphere2.position.z = -0.75
+scene.add(dielectricSphere2)
+
+const dielectricSphere3 = new THREE.Mesh(
+  new THREE.SphereGeometry(0.5),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.0, roughness: 0.6 }),
+)
+dielectricSphere3.position.x = -2
+dielectricSphere3.position.z = 0.75
+scene.add(dielectricSphere3)
+
+const dielectricSphere4 = new THREE.Mesh(
+  new THREE.SphereGeometry(0.5),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.0, roughness: 0.8 }),
+)
+dielectricSphere4.position.x = -2
+dielectricSphere4.position.z = 2.25
+scene.add(dielectricSphere4)
+
+const dielectricSphere5 = new THREE.Mesh(
+  new THREE.SphereGeometry(0.5),
+  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.0, roughness: 1.0 }),
+)
+dielectricSphere5.position.x = -2
+dielectricSphere5.position.z = 3.75
+scene.add(dielectricSphere5)
 
 const gltfLoader = new GLTFLoader()
 const dracoLoader = new DRACOLoader()
@@ -94,7 +247,7 @@ dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5
 gltfLoader.setDRACOLoader(dracoLoader)
 
 const gltf = await gltfLoader.loadAsync('sponza.glb')
-scene.add(gltf.scene)
+// scene.add(gltf.scene)
 
 const geometries = []
 const materials = []
@@ -110,9 +263,7 @@ scene.traverse((node) => {
     geometries.push(geometry)
 
     const isEmissive =
-      node.material.emissive.r > 0 &&
-      node.material.emissive.g > 0 &&
-      node.material.emissive.b > 0 &&
+      (node.material.emissive.r > 0 || node.material.emissive.g > 0 || node.material.emissive.b > 0) &&
       node.material.emissiveIntensity > 0
 
     let mapIndex = -1
@@ -127,6 +278,8 @@ scene.traverse((node) => {
     })
 
     // TODO: add ior & anisotropy?
+    node.material = node.material.clone()
+    node.material.customProgramCacheKey = () => geometryId + ''
     node.material.onBeforeCompile = (shader) => {
       shader.fragmentShader = shader.fragmentShader
         .replace(
@@ -160,7 +313,7 @@ scene.traverse((node) => {
 
               #if isEmissive == 1
                 gl_FragColor = vec4(totalEmissiveRadiance, 0);
-                gNormal = vec4(octEncode(normal), 0, 0);
+                gNormal = vec4(0, 0, 0, 0);
               #else
                 gl_FragColor = vec4(diffuseColor.rgb, 0);
                 gNormal = vec4(octEncode(normal), metalness, roughness);
@@ -581,7 +734,7 @@ const rcMaterial = new THREE.ShaderMaterial({
         vec4 packedNormal = texture(normalTexture, raymarch_result.hit_uv);
 
         // TODO: multi-bounce
-        bool isEmissive = dot(packedNormal.ba, packedNormal.ba) < 1.0;
+        bool isEmissive = dot(packedNormal.rg, packedNormal.rg) < 1e-7;
         if (isEmissive) hit.color = packedAlbedo.rgb;
       }
 
@@ -710,8 +863,8 @@ const rcMaterial = new THREE.ShaderMaterial({
       ray.maxDistance = intervalRange.y;
 
       Hit hit;
-      // bool isHit = traceScene(ray, hit);
-      bool isHit = traceSceneScreenspace(ray, hit);
+      bool isHit = traceScene(ray, hit);
+      // bool isHit = traceSceneScreenspace(ray, hit);
 
       // Sample cascade N radiance
       vec3 radiance = vec3(0, 0, 0);
@@ -780,7 +933,7 @@ const rcMaterial = new THREE.ShaderMaterial({
       vec4 packedAlbedo = texture(albedoTexture, uv);
       vec4 packedNormal = texture(normalTexture, uv);
 
-      bool isEmissive = dot(packedNormal.ba, packedNormal.ba) < 1.0;
+      bool isEmissive = dot(packedNormal.rg, packedNormal.rg) < 1e-7;
       vec3 albedo = sRGBTransferOETF(vec4(packedAlbedo.rgb, 1)).rgb;
       vec3 normal = normalize((viewMatrixInverse * vec4(octDecode(packedNormal.rg), 0)).xyz);
       float metalness = isEmissive ? 0.0 : packedNormal.b;
@@ -798,6 +951,13 @@ const rcMaterial = new THREE.ShaderMaterial({
         return;
       }
       currentDepth = linearizeDepth(currentDepth);
+
+      if (isEmissive) {
+        gl_FragColor = vec4(albedo, 1);
+        #include <colorspace_fragment>
+        #include <tonemapping_fragment>
+        #include <dithering_fragment>
+      }
 
       // Bilinear samples
       vec2 probeGridSize = resolutionPOT * 0.25;
@@ -886,7 +1046,7 @@ rcMaterial.uniforms.normalAttribute.value.updateFrom(mergedGeometry.attributes.n
 rcMaterial.uniforms.uvAttribute.value.updateFrom(mergedGeometry.attributes.uv)
 rcMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
 
-const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, samples: 8, type: THREE.HalfFloatType })
+const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, type: THREE.HalfFloatType })
 gBufferTarget.textures[0].type = THREE.FloatType
 gBufferTarget.textures[0].format = 'RGB'
 gBufferTarget.textures[0].internalFormat = 'R11F_G11F_B10F'
