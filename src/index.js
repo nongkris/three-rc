@@ -523,6 +523,15 @@ const rcMaterial = new THREE.ShaderMaterial({
       return lightScatter * viewScatter * energyFactor * (1.0 / PI);
     }
 
+    // https://unrealengine.com/en-US/blog/physically-based-shading-on-mobile
+    vec2 F_AB(float a, float NoV) {
+      const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+      const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+      vec4 r = a * c0 + c1;
+      float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
+      return vec2(-1.04, 1.04) * a004 + r.zw;
+    }
+
     // Lagarde 2015, "Moving Frostbite to Physically Based Rendering"
     vec3 Frostbite_BRDF(vec3 V, vec3 N, vec3 L, vec3 albedo, float roughness, float metalness, vec3 F0) {
       vec3 H = normalize(V + L);
@@ -539,6 +548,11 @@ const rcMaterial = new THREE.ShaderMaterial({
       vec3 F = F_Schlick(LoH, F0, vec3(1));
 
       vec3 Fr = D * V_G * F;
+
+      // Kulla 2017, "Revisiting Physically Based Shading at Imageworks"
+      // vec2 F_ab = F_AB(alpha, NoV);
+      // vec3 energyCompensation = 1.0 + F0 * (1.0 / F_ab.x - 1.0);
+      // Fr *= energyCompensation;
 
       vec3 Fd = albedo * Fd_Burley(NoV, NoL, LoH, roughness);
 
@@ -889,21 +903,6 @@ const rcMaterial = new THREE.ShaderMaterial({
       return offsets[offsetIndex];
     }
 
-    // Computes cosine weight by taking the average of NoL over the probe hemisphere
-    float computeCosineWeight(ivec2 dirXY, vec3 normal, int probeTileSize) {
-      float cosTheta = 0.0;
-
-      for (int i = 0; i < 4; i++) {
-        float x = 0.25 + 0.5 * float(i % 2);
-        float y = 0.25 + 0.5 * float(i / 2);
-        vec2 intervalUV = (vec2(dirXY) + vec2(x, y)) / float(probeTileSize);
-        vec3 intervalDir = octDecode(intervalUV);
-        cosTheta += max(0.0, dot(normal, intervalDir)) * 0.25;
-      }
-
-      return cosTheta;
-    }
-
     void trace() {
       // Probe parameters for cascade N
       ivec2 pixel = ivec2(gl_FragCoord.xy);
@@ -1001,7 +1000,7 @@ const rcMaterial = new THREE.ShaderMaterial({
 
       bool isEmissive = dot(packedNormal.rg, packedNormal.rg) < 1e-7;
       vec3 albedo = packedAlbedo.rgb;
-      vec3 normal = normalize((viewMatrixInverse * vec4(octDecode(packedNormal.rg), 0)).xyz);
+      vec3 normal = normalize(mat3(viewMatrixInverse) * octDecode(packedNormal.rg));
       float metalness = isEmissive ? 0.0 : packedNormal.b;
       float roughness = isEmissive ? 1.0 : packedNormal.a;
 
@@ -1040,7 +1039,6 @@ const rcMaterial = new THREE.ShaderMaterial({
         ivec2 probeBaseCoord = clamp(ivec2(probeBase) + getBilinearOffset(probeIdx), ivec2(0), ivec2(probeGridSize) - 1);
 
         vec3 probeRadiance = vec3(0);
-        float cosineWeight = 0.0;
 
         const int probeTileSize = 4;
         for (int directionIndex = 0; directionIndex < (probeTileSize * probeTileSize); directionIndex++) {
@@ -1055,14 +1053,9 @@ const rcMaterial = new THREE.ShaderMaterial({
           vec3 L = octDecode(dirUV);
 
           probeRadiance += Frostbite_BRDF(V, N, L, albedo, roughness, metalness, F0) * sampleColor;
-
-          // TODO: octrahedral rays are not equal area and create bias in some directions (e.g., Cornell Box)
-          // float cosTheta = computeCosineWeight(dirXY, normal, probeTileSize);
-          float cosTheta = max(dot(N, L), 0.0);
-          cosineWeight += cosTheta;
         }
 
-        radiance += (probeRadiance) * bilinearWeights[probeIdx];
+        radiance += probeRadiance * bilinearWeights[probeIdx];
       }
 
       gl_FragColor = vec4(radiance, 1);
