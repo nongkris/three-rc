@@ -68,6 +68,7 @@ function mergeGeometries(geometries) {
 }
 
 const renderer = new THREE.WebGLRenderer({ reverseDepthBuffer: true })
+renderer.toneMapping = THREE.ACESFilmicToneMapping
 document.body.appendChild(renderer.domElement)
 
 THREE.Texture.DEFAULT_ANISOTROPY = renderer.capabilities.getMaxAnisotropy()
@@ -241,13 +242,22 @@ dielectricSphere5.position.x = -2
 dielectricSphere5.position.z = 3.75
 scene.add(dielectricSphere5)
 
+scene.clear()
+
 const gltfLoader = new GLTFLoader()
 const dracoLoader = new DRACOLoader()
 dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.5/')
 gltfLoader.setDRACOLoader(dracoLoader)
 
-const gltf = await gltfLoader.loadAsync('sponza.glb')
-// scene.add(gltf.scene)
+const gltf = await gltfLoader.loadAsync('sponza-cube-test.glb')
+scene.add(gltf.scene)
+
+camera.position.set(-0.8706605684028507, 2.2165019092459364, 3.070496327098717)
+camera.fov = 95
+camera.updateProjectionMatrix()
+
+controls.target.set(-0.5092487010358047, 1.097776895374574, -0.3392563821659754)
+controls.update()
 
 const geometries = []
 const materials = []
@@ -275,6 +285,8 @@ scene.traverse((node) => {
     materials.push({
       emissive: new THREE.Color(node.material.emissive).multiplyScalar(node.material.emissiveIntensity),
       map: mapIndex,
+      metalness: node.material.metalness,
+      roughness: node.material.roughness,
     })
 
     // TODO: add ior & anisotropy?
@@ -443,6 +455,8 @@ const rcMaterial = new THREE.ShaderMaterial({
     struct Material {
       vec3 emissive;
       int map;
+      float metalness;
+      float roughness;
     };
     uniform Material[DEPTH] materials;
 
@@ -471,6 +485,65 @@ const rcMaterial = new THREE.ShaderMaterial({
 
     #include <common>
     #include <dithering_pars_fragment>
+    #undef F_Schlick
+
+    // Schlick 1994, "An Inexpensive BRDF Model for Physically-Based Rendering"
+    // Karis 2013, "Real Shading in Unreal Engine 4"
+    vec3 F_Schlick(float LoH, vec3 f0, vec3 f90) {
+      float w = exp2(LoH * (-5.55473 * LoH - 6.98316));
+      return mix(f0, f90, w);
+    }
+
+    // Walter 2007, "Microfacet Models for Refraction through Rough Surfaces"
+    float D_GGX(float NoH, float a) {
+      float a2 = a * a;
+      float f = (NoH * a2 - NoH) * NoH + 1.0;
+      return a2 / (PI * f * f);
+    }
+
+    // Heitz 2014, "Understanding the Masking-Shadowing Function in Microfacet-Based BRDFs"
+    float V_SmithGGXCorrelated(float NoV, float NoL, float a) {
+      float a2 = a * a;
+      float GGXL = NoV * sqrt((-NoL * a2 + NoL) * NoL + a2);
+      float GGXV = NoL * sqrt((-NoV * a2 + NoV) * NoV + a2);
+      return 0.5 / (GGXV + GGXL);
+    }
+
+    // Burley 2012, "Physically-Based Shading at Disney"
+    float Fd_Burley(float NoV, float NoL, float LoH, float a) {
+      // Lagarde 2015, "Moving Frostbite to Physically Based Rendering"
+      float energyBias = mix(0.0, 0.5, a);
+      float energyFactor = mix(1.0, 1.0 / 1.51, a);
+
+      float f90 = energyBias + 2.0 * (LoH * LoH) * a;
+
+      float lightScatter = F_Schlick(NoL, 1.0, f90);
+      float viewScatter = F_Schlick(NoV, 1.0, f90);
+
+      return lightScatter * viewScatter * energyFactor * (1.0 / PI);
+    }
+
+    // Lagarde 2015, "Moving Frostbite to Physically Based Rendering"
+    vec3 Frostbite_BRDF(vec3 V, vec3 N, vec3 L, vec3 albedo, float roughness, float metalness, vec3 F0) {
+      vec3 H = normalize(V + L);
+
+      float NoV = max(dot(N, V), 0.001);
+      float NoL = max(dot(N, L), 0.0);
+      float NoH = max(dot(N, H), 0.0);
+      float LoH = max(dot(L, H), 0.0);
+
+      float alpha = roughness * roughness;
+
+      float D = D_GGX(NoH, alpha);
+      float V_G = V_SmithGGXCorrelated(NoV, NoL, alpha);
+      vec3 F = F_Schlick(LoH, F0, vec3(1));
+
+      vec3 Fr = D * V_G * F;
+
+      vec3 Fd = albedo * Fd_Burley(NoV, NoL, LoH, roughness);
+
+      return ((1.0 - metalness) * Fd + Fr) * NoL;
+    }
 
     // https://jcgt.org/published/0003/02/01/paper.pdf
     vec2 signNotZero(vec2 v) {
@@ -662,7 +735,9 @@ const rcMaterial = new THREE.ShaderMaterial({
       vec3 throughput = vec3(1);
       bool hitAnything = false;
 
-      for (int bounce = 0; bounce < numBounces; bounce++) {
+      vec3 probePosition = ray.origin;
+
+      for (int bounce = 0; bounce < 4; bounce++) {
         vec3 rayPosition = ray.origin + ray.direction * ray.minDistance;
 
         uvec4 faceIndices = uvec4(0u);
@@ -694,17 +769,27 @@ const rcMaterial = new THREE.ShaderMaterial({
         // Terminate early if hitting a light to avoid multiple light hits
         if (dot(material.emissive, material.emissive) > 0.0) break;
 
-        // Evaluate material for bounce lighting
-        if (material.map != -1) {
+        // vec3 normal = normalize(faceNormal * side);
+        vec3 normal = textureSampleBarycoord(normalAttribute, barycoord, faceIndices.xyz).xyz;
+
+        // Evaluate BRDF for bounce lighting
+        if (bounce > 0 && material.map != -1) {
           vec2 uv = textureSampleBarycoord(uvAttribute, barycoord, faceIndices.xyz).xy;
-          vec4 diffuse = texture(map, vec3(uv, material.map));
-          throughput *= diffuse.rgb * diffuse.a;
+          vec3 albedo = texture(map, vec3(uv, material.map)).rgb;
+
+          const float ior = 1.5; // TODO: store ior/anisotropy
+          const float dielectricF0 = pow(ior - 1.0, 2.0) / pow(ior + 1.0, 2.0);
+          vec3 F0 = mix(vec3(dielectricF0), albedo, material.metalness);
+
+          vec3 N = normal;
+          vec3 V = -ray.direction;
+          vec3 L = normalize(probePosition - ray.origin);
+
+          throughput *= Frostbite_BRDF(V, N, L, albedo, material.roughness, material.metalness, F0);
         }
 
         // Reflect next ray from hit normal
         vec3 hitPoint = ray.origin + ray.direction * dist;
-        // vec3 normal = normalize(faceNormal * side);
-        vec3 normal = textureSampleBarycoord(normalAttribute, barycoord, faceIndices.xyz).xyz;
         ray.origin = hitPoint + normal * 0.001;
         ray.direction = reflect(ray.direction, normal);
         ray.minDistance = 0.001;
@@ -819,25 +904,6 @@ const rcMaterial = new THREE.ShaderMaterial({
       return cosTheta;
     }
 
-    const float Fd_Lambert = 1.0 / PI;
-
-    float D_GGX(float NoH, float a) {
-      float a2 = a * a;
-      float f = (NoH * a2 - NoH) * NoH + 1.0;
-      return a2 / (PI * f * f);
-    }
-
-    vec3 F_Schlick(float u, vec3 f0) {
-      return f0 + (1.0 - f0) * pow(1.0 - u, 5.0);
-    }
-
-    float V_SmithGGXCorrelated(float NoV, float NoL, float a) {
-      float a2 = a * a;
-      float GGXL = NoV * sqrt((-NoL * a2 + NoL) * NoL + a2);
-      float GGXV = NoL * sqrt((-NoV * a2 + NoV) * NoV + a2);
-      return 0.5 / (GGXV + GGXL);
-    }
-
     void trace() {
       // Probe parameters for cascade N
       ivec2 pixel = ivec2(gl_FragCoord.xy);
@@ -934,7 +1000,7 @@ const rcMaterial = new THREE.ShaderMaterial({
       vec4 packedNormal = texture(normalTexture, uv);
 
       bool isEmissive = dot(packedNormal.rg, packedNormal.rg) < 1e-7;
-      vec3 albedo = sRGBTransferOETF(vec4(packedAlbedo.rgb, 1)).rgb;
+      vec3 albedo = packedAlbedo.rgb;
       vec3 normal = normalize((viewMatrixInverse * vec4(octDecode(packedNormal.rg), 0)).xyz);
       float metalness = isEmissive ? 0.0 : packedNormal.b;
       float roughness = isEmissive ? 1.0 : packedNormal.a;
@@ -951,13 +1017,6 @@ const rcMaterial = new THREE.ShaderMaterial({
         return;
       }
       currentDepth = linearizeDepth(currentDepth);
-
-      if (isEmissive) {
-        gl_FragColor = vec4(albedo, 1);
-        #include <colorspace_fragment>
-        #include <tonemapping_fragment>
-        #include <dithering_fragment>
-      }
 
       // Bilinear samples
       vec2 probeGridSize = resolutionPOT * 0.25;
@@ -987,38 +1046,23 @@ const rcMaterial = new THREE.ShaderMaterial({
         for (int directionIndex = 0; directionIndex < (probeTileSize * probeTileSize); directionIndex++) {
           // Sample probe contribution
           ivec2 dirXY = ivec2(directionIndex % probeTileSize, directionIndex / probeTileSize);
-          vec2 dirUV =  (vec2(dirXY) + 0.5) / float(probeTileSize);
+          vec2 dirUV = (vec2(dirXY) + 0.5) / float(probeTileSize);
           ivec2 sampleCoord = dirXY * ivec2(probeGridSize) + probeBaseCoord;
           vec2 sampleUV = (vec2(sampleCoord) + 0.5) / vec2(probeGridSize * float(probeTileSize));
           vec3 sampleColor = isEmissive ? albedo : texture(cascadeTexture, sampleUV).rgb;
 
           // Evaluate BRDF in probe direction
           vec3 L = octDecode(dirUV);
-          vec3 H = normalize(V + L);
 
-          float NoV = max(dot(N, V), 0.001);
-          float NoL = max(dot(N, L), 0.0);
-          float NoH = max(dot(N, H), 0.0);
-          float LoH = max(dot(L, H), 0.0);
-
-          float alpha = roughness * roughness;
-
-          float D = D_GGX(NoH, alpha);
-          float V_G = V_SmithGGXCorrelated(NoV, NoL, alpha);
-          vec3 F = F_Schlick(LoH, F0);
-
-          vec3 specular = D * V_G * F;
-          vec3 diffuse = albedo * Fd_Lambert * (1.0 - metalness);
-
-          probeRadiance += (specular + diffuse) * NoL * sampleColor;
+          probeRadiance += Frostbite_BRDF(V, N, L, albedo, roughness, metalness, F0) * sampleColor;
 
           // TODO: octrahedral rays are not equal area and create bias in some directions (e.g., Cornell Box)
           // float cosTheta = computeCosineWeight(dirXY, normal, probeTileSize);
-          float cosTheta = NoL;
+          float cosTheta = max(dot(N, L), 0.0);
           cosineWeight += cosTheta;
         }
 
-        radiance += (probeRadiance / cosineWeight) * bilinearWeights[probeIdx];
+        radiance += (probeRadiance) * bilinearWeights[probeIdx];
       }
 
       gl_FragColor = vec4(radiance, 1);
