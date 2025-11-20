@@ -67,7 +67,7 @@ function mergeGeometries(geometries) {
   return geometry
 }
 
-const renderer = new THREE.WebGLRenderer({ reverseDepthBuffer: true })
+const renderer = new THREE.WebGLRenderer({ reversedDepthBuffer: true })
 renderer.toneMapping = THREE.ACESFilmicToneMapping
 document.body.appendChild(renderer.domElement)
 
@@ -327,7 +327,7 @@ scene.traverse((node) => {
                 gl_FragColor = vec4(totalEmissiveRadiance, 0);
                 gNormal = vec4(0, 0, 0, 0);
               #else
-                gl_FragColor = vec4(diffuseColor.rgb, 0);
+                gl_FragColor = vec4(diffuseColor.rgb, 1);
                 gNormal = vec4(octEncode(normal), metalness, roughness);
               #endif
 
@@ -577,7 +577,7 @@ const rcMaterial = new THREE.ShaderMaterial({
 
     // https://twitter.com/SebAaltonen/status/1772577195338113454
     float linearizeDepth(float depth) {
-      #ifndef USE_REVERSEDEPTHBUF
+      #ifndef USE_REVERSED_DEPTH_BUFFER
         depth = depth * 2.0 - 1.0;
       #endif
       return -projectionMatrix[3][2] / (projectionMatrix[2][2] + depth);
@@ -833,7 +833,8 @@ const rcMaterial = new THREE.ShaderMaterial({
         vec4 packedNormal = texture(normalTexture, raymarch_result.hit_uv);
 
         // TODO: multi-bounce
-        bool isEmissive = dot(packedNormal.rg, packedNormal.rg) < 1e-7;
+        // bool isEmissive = dot(packedNormal.rg, packedNormal.rg) < 1e-7;
+        bool isEmissive = packedAlbedo.a < 0.5;
         if (isEmissive) hit.color = packedAlbedo.rgb;
       }
 
@@ -928,8 +929,8 @@ const rcMaterial = new THREE.ShaderMaterial({
       ray.maxDistance = intervalRange.y;
 
       Hit hit;
-      bool isHit = traceScene(ray, hit);
-      // bool isHit = traceSceneScreenspace(ray, hit);
+      // bool isHit = traceScene(ray, hit);
+      bool isHit = traceSceneScreenspace(ray, hit);
 
       // Sample cascade N radiance
       vec3 radiance = vec3(0, 0, 0);
@@ -998,13 +999,14 @@ const rcMaterial = new THREE.ShaderMaterial({
       vec4 packedAlbedo = texture(albedoTexture, uv);
       vec4 packedNormal = texture(normalTexture, uv);
 
-      bool isEmissive = dot(packedNormal.rg, packedNormal.rg) < 1e-7;
+      // bool isEmissive = dot(packedNormal.rg, packedNormal.rg) < 1e-7;
+      bool isEmissive = packedAlbedo.a < 0.5;
       vec3 albedo = packedAlbedo.rgb;
       vec3 normal = normalize(mat3(viewMatrixInverse) * octDecode(packedNormal.rg));
       float metalness = isEmissive ? 0.0 : packedNormal.b;
       float roughness = isEmissive ? 1.0 : packedNormal.a;
 
-      #ifdef USE_REVERSEDEPTHBUF
+      #ifdef USE_REVERSED_DEPTH_BUFFER
         const float BACKGROUND_DEPTH = 0.0;
       #else
         const float BACKGROUND_DEPTH = 1.0;
@@ -1084,9 +1086,9 @@ rcMaterial.uniforms.uvAttribute.value.updateFrom(mergedGeometry.attributes.uv)
 rcMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
 
 const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, type: THREE.HalfFloatType })
-gBufferTarget.textures[0].type = THREE.FloatType
-gBufferTarget.textures[0].format = 'RGB'
-gBufferTarget.textures[0].internalFormat = 'R11F_G11F_B10F'
+gBufferTarget.textures[0].type = THREE.HalfFloatType
+// gBufferTarget.textures[0].format = 'RGB'
+// gBufferTarget.textures[0].internalFormat = 'R11F_G11F_B10F'
 gBufferTarget.textures[1].type = THREE.UnsignedByteType
 gBufferTarget.textures[1].format = 'RGBA'
 gBufferTarget.textures[1].internalFormat = null
@@ -1111,8 +1113,8 @@ let hizTexture = null
 let hizFramebuffer = null
 
 onresize = () => {
-  const dpr = Math.min(2, Math.max(1, devicePixelRatio))
-  // const dpr = 1
+  // const dpr = Math.min(2, Math.max(1, devicePixelRatio))
+  const dpr = 1
 
   renderer.setSize(innerWidth, innerHeight)
   renderer.setPixelRatio(dpr)
