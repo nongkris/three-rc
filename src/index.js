@@ -869,19 +869,18 @@ const rcMaterial = new THREE.ShaderMaterial({
       return ratio;
     }
 
-    vec2 getIntervalScale(const int cascadeLevel) {
-      const float ANGULAR_FACTOR = 4.0;
-      if (cascadeLevel == 0) return vec2(0.0, ANGULAR_FACTOR);
-      float start = pow(ANGULAR_FACTOR, float(cascadeLevel));
-      return vec2(start, start * ANGULAR_FACTOR);
+    float getIntervalScale(int cascadeLevel) {
+      const int ANGULAR_FACTOR = 4;
+      if (cascadeLevel == 0) return 0.0;
+      return pow(float(ANGULAR_FACTOR), float(cascadeLevel));
     }
 
-    vec2 getIntervalRange(const int cascadeLevel) {
+    vec2 getIntervalRange(int cascadeLevel) {
       // PI4 is the surface area of a unit sphere
-      const float maxSolidAngle = 0.005;
+      const float maxSolidAngle = 0.001;
       const float raysPerDim0 = 4.0;
       const float baseIntervalLength = maxSolidAngle * (raysPerDim0 * raysPerDim0) / (PI * 4.0);
-      return intervalLength * baseIntervalLength * getIntervalScale(cascadeLevel);
+      return intervalLength * baseIntervalLength * vec2(getIntervalScale(cascadeLevel), getIntervalScale(cascadeLevel + 1));
     }
 
     vec4 getBilinearWeights(vec2 ratio) {
@@ -929,8 +928,8 @@ const rcMaterial = new THREE.ShaderMaterial({
       ray.maxDistance = intervalRange.y;
 
       Hit hit;
-      // bool isHit = traceScene(ray, hit);
-      bool isHit = traceSceneScreenspace(ray, hit);
+      bool isHit = traceScene(ray, hit);
+      // bool isHit = traceSceneScreenspace(ray, hit);
 
       // Sample cascade N radiance
       vec3 radiance = vec3(0, 0, 0);
