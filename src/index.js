@@ -265,7 +265,7 @@ const gltf = await gltfLoader.loadAsync('sponza-cube-test.glb')
 scene.add(gltf.scene)
 
 const geometries = []
-const materials = []
+const emissives = []
 
 scene.updateMatrixWorld()
 scene.traverse((node) => {
@@ -281,7 +281,7 @@ scene.traverse((node) => {
       node.material.emissiveIntensity > 0
 
     const emissive = new THREE.Color(node.material.emissive).multiplyScalar(node.material.emissiveIntensity)
-    materials.push({ emissive }) // TODO: Adreno might not like this
+    emissives.push(emissive)
 
     // TODO: add ior & anisotropy?
     node.material = node.material.clone()
@@ -325,6 +325,28 @@ bvhUniform.updateFrom(bvh)
 const idAttribute = new UIntVertexAttributeTexture()
 idAttribute.updateFrom(mergedGeometry.attributes.id)
 
+const width = emissives.length
+const height = 1
+const emissiveTextureData = new Float32Array(width * height * 4) // TODO: three should accept Float16Array
+for (let i = 0; i < width; i++) {
+  const emissive = emissives[i]
+  emissiveTextureData[i * 4 + 0] = emissive.r
+  emissiveTextureData[i * 4 + 1] = emissive.g
+  emissiveTextureData[i * 4 + 2] = emissive.b
+  emissiveTextureData[i * 4 + 3] = 0
+}
+
+const emissiveTexture = new THREE.DataTexture(emissiveTextureData, width, height)
+emissiveTexture.magFilter = THREE.NearestFilter
+emissiveTexture.minFilter = THREE.NearestFilter
+emissiveTexture.wrapS = THREE.ClampToEdgeWrapping
+emissiveTexture.wrapT = THREE.ClampToEdgeWrapping
+emissiveTexture.format = 'RGB'
+emissiveTexture.type = THREE.FloatType
+emissiveTexture.internalFormat = 'R11F_G11F_B10F'
+emissiveTexture.generateMipmaps = false
+emissiveTexture.needsUpdate = true
+
 const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, type: THREE.HalfFloatType })
 gBufferTarget.textures[0].type = THREE.HalfFloatType
 // gBufferTarget.textures[0].format = 'RGB'
@@ -352,7 +374,7 @@ const rcMaterial = new THREE.ShaderMaterial({
     depthTexture: { value: gBufferTarget.depthTexture }, // TODO: use Hi-Z min/max
     bvh: { value: bvhUniform },
     idAttribute: { value: idAttribute },
-    materials: { value: materials },
+    emissiveTexture: { value: emissiveTexture },
     viewMatrixInverse: { value: camera.matrixWorld },
   },
   vertexShader: /* glsl */ `
@@ -366,11 +388,6 @@ const rcMaterial = new THREE.ShaderMaterial({
   fragmentShader: /* glsl */ `
     #include <bvh>
 
-    struct Material {
-      vec3 emissive;
-    };
-    uniform Material[DEPTH] materials;
-
     uniform vec2 resolutionPOT;
     uniform float intervalLength;
     uniform int probeSpacing;
@@ -382,6 +399,7 @@ const rcMaterial = new THREE.ShaderMaterial({
     uniform mat4 projectionMatrix;
     uniform mat4 viewMatrixInverse;
     uniform usampler2D idAttribute;
+    uniform sampler2D emissiveTexture;
     uniform BVH bvh;
 
     #include <common>
@@ -415,8 +433,9 @@ const rcMaterial = new THREE.ShaderMaterial({
       if (!isHit) return false;
 
       uint id = uTexelFetch1D(idAttribute, faceIndices.x).r;
-      Material material = materials[id];
-      hit.color = material.emissive;
+      vec3 emissive = texelFetch(emissiveTexture, ivec2(id, 0), 0).rgb;
+
+      hit.color = emissive;
 
       return true;
     }
@@ -534,11 +553,11 @@ const rcMaterial = new THREE.ShaderMaterial({
         ivec2 probeCoords[4];
         vec3 probeWorldPos[4];
 
-        for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
-          probeCoords[probeIdx] = clamp(upperProbeBase + getBilinearOffset(probeIdx), ivec2(0), ivec2(upperProbeGridSize - 1));
-          vec2 probeUV = (vec2(probeCoords[probeIdx]) + 0.5) / vec2(upperProbeGridSize);
+        for (int probeIndex = 0; probeIndex < 4; probeIndex++) {
+          probeCoords[probeIndex] = clamp(upperProbeBase + getBilinearOffset(probeIndex), ivec2(0), ivec2(upperProbeGridSize - 1));
+          vec2 probeUV = (vec2(probeCoords[probeIndex]) + 0.5) / vec2(upperProbeGridSize);
           float probeDepth = linearizeDepth(textureLod(depthTexture, probeUV, float(cascadeLevel + 1)).r);
-          probeWorldPos[probeIdx] = getWorldPosition(probeUV, probeDepth);
+          probeWorldPos[probeIndex] = getWorldPosition(probeUV, probeDepth);
         }
 
         vec2 ratio3d = getBilinear3dRatioIter(probeWorldPos, worldPos, upperProbeFrac, 4);
