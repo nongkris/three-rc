@@ -261,7 +261,14 @@ const dracoLoader = new DRACOLoader()
 dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.5/')
 gltfLoader.setDRACOLoader(dracoLoader)
 
-const gltf = await gltfLoader.loadAsync('sponza-cube-test.glb')
+const emissiveCube = new THREE.Mesh(
+  new THREE.BoxGeometry(1, 1, 1),
+  new THREE.MeshStandardMaterial({ emissive: 0xffffff, emissiveIntensity: 10 }),
+)
+emissiveCube.position.set(0, 0.5, 0)
+scene.add(emissiveCube)
+
+const gltf = await gltfLoader.loadAsync('sponza.glb')
 scene.add(gltf.scene)
 
 const geometries = []
@@ -272,7 +279,10 @@ scene.traverse((node) => {
   if (node.isMesh && node.visible) {
     const geometryId = geometries.length
     const geometry = node.geometry.clone() // TODO: this is a hack and won't scale well
-    geometry.setAttribute('id', new THREE.BufferAttribute(new Uint32Array(geometry.index.count).fill(geometryId), 1))
+    geometry.setAttribute(
+      'id',
+      new THREE.BufferAttribute(new Uint32Array(geometry.attributes.position.count).fill(geometryId), 1),
+    )
     geometry.applyMatrix4(node.matrixWorld)
     geometries.push(geometry)
 
@@ -317,7 +327,7 @@ scene.traverse((node) => {
 })
 
 const mergedGeometry = mergeGeometries(geometries)
-const bvh = new MeshBVH(mergedGeometry, { maxLeafTris: 1, strategy: SAH })
+const bvh = new MeshBVH(mergedGeometry, { maxLeafTris: 1, strategy: SAH, indirect: true })
 
 const bvhUniform = new MeshBVHUniformStruct()
 bvhUniform.updateFrom(bvh)
@@ -432,6 +442,7 @@ const rcMaterial = new THREE.ShaderMaterial({
       bool isHit = bvhIntersectFirstHitInterval(bvh, ray.origin, ray.direction, ray.interval, faceIndices, faceNormal, barycoord, side, dist);
       if (!isHit) return false;
 
+      // TODO: this seems broken on a complex scene like Bistro -- does the BVH reorder and give zeroes?
       uint id = uTexelFetch1D(idAttribute, faceIndices.x).r;
       vec3 emissive = texelFetch(emissiveTexture, ivec2(id, 0), 0).rgb;
 
