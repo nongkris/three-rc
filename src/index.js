@@ -4,7 +4,7 @@ import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { MeshBVH, MeshBVHUniformStruct, UIntVertexAttributeTexture, BVHShaderGLSL, SAH } from 'three-mesh-bvh'
 
-const BASE_INTERVAL_LENGTH = 0.001
+const BASE_INTERVAL_LENGTH = 0.005
 const PROBE_SPACING = 4
 
 function mergeGeometries(geometries) {
@@ -807,7 +807,7 @@ let NUM_CASCADES = 0
 const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
 
 onresize = () => {
-  const dpr = Math.min(2, Math.max(1, devicePixelRatio))
+  const dpr = Math.min(1.25, Math.max(1, devicePixelRatio))
 
   renderer.setSize(innerWidth, innerHeight)
   renderer.setPixelRatio(dpr)
@@ -815,23 +815,23 @@ onresize = () => {
 
   // Use POT for internal resolution for ANGLE/D3Dx
   // https://bugs.chromium.org/p/chromium/issues/detail?id=1383129
-  const width = Math.floor(dpr * Math.pow(2, Math.ceil(Math.log2(innerWidth))))
-  const height = Math.floor(dpr * Math.pow(2, Math.ceil(Math.log2(innerHeight))))
+  const width = Math.pow(2, Math.ceil(Math.log2(innerWidth)))
+  const height = Math.pow(2, Math.ceil(Math.log2(innerHeight)))
 
-  resolutionPOT.set(width, height)
-  gBufferTarget.setSize(width, height)
+  resolutionPOT.set(Math.floor(dpr * width), Math.floor(dpr * height))
+  gBufferTarget.setSize(Math.floor(devicePixelRatio * width), Math.floor(devicePixelRatio * height))
 
   camera.aspect = width / height
   camera.updateProjectionMatrix()
 
-  NUM_CASCADES = Math.ceil(Math.log(Math.max(width, height), 4))
+  NUM_CASCADES = Math.ceil(Math.log(Math.max(resolutionPOT.width, resolutionPOT.height), 4))
   rcMaterial.uniforms.numCascades.value = NUM_CASCADES
 
   for (const cascadeTarget of cascadeTargets) {
     cascadeTarget.texture.format = 'RGB'
     cascadeTarget.texture.type = THREE.FloatType
     cascadeTarget.texture.internalFormat = 'R11F_G11F_B10F'
-    cascadeTarget.setSize(width, height)
+    cascadeTarget.setSize(resolutionPOT.width, resolutionPOT.height)
   }
 }
 onresize()
