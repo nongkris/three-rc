@@ -64,7 +64,7 @@ function mergeGeometries(geometries) {
 
 // Modified to support min/max ray interval. Min is ignored to avoid misses with multi-bounce tracing.
 // https://github.com/gkjohnson/three-mesh-bvh/blob/master/src/gpu/glsl/bvh_ray_functions.glsl.js
-const bvhShaders =
+THREE.ShaderChunk['bvh'] =
   BVHShaderGLSL.common_functions +
   BVHShaderGLSL.bvh_struct_definitions +
   BVHShaderGLSL.bvh_ray_functions +
@@ -204,6 +204,43 @@ const bvhShaders =
   }
 `
 
+THREE.ShaderChunk['normal_methods'] = /* glsl */ `
+  // https://jcgt.org/published/0003/02/01/paper.pdf
+  vec2 signNotZero(vec2 v) {
+    return vec2((v.x >= 0.0) ? +1.0 : -1.0, (v.y >= 0.0) ? +1.0 : -1.0);
+  }
+  vec2 octEncode(vec3 n) {
+    vec2 p = n.xy * (1.0 / (abs(n.x) + abs(n.y) + abs(n.z)));
+    p = (n.z <= 0.0) ? ((1.0 - abs(p.yx)) * signNotZero(p)) : p;
+    return p * 0.5 + 0.5;
+  }
+  vec3 octDecode(vec2 f) {
+    f = f * 2.0 - 1.0;
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * signNotZero(n.xy);
+    return normalize(n);
+  }
+`
+
+THREE.ShaderChunk['depth_methods'] = /* glsl */ `
+  // https://twitter.com/SebAaltonen/status/1772577195338113454
+  float linearizeDepth(float depth) {
+    #ifndef USE_REVERSED_DEPTH_BUFFER
+      depth = depth * 2.0 - 1.0;
+    #endif
+    return -projectionMatrix[3][2] / (projectionMatrix[2][2] + depth);
+  }
+  vec3 getViewPosition(vec2 uv, float viewZ) {
+    vec2 halfTanFov = 1.0 / vec2(projectionMatrix[0][0], projectionMatrix[1][1]);
+    return vec3(-halfTanFov * (uv * 2.0 - 1.0) * viewZ, viewZ);
+  }
+  vec3 getWorldPosition(vec2 uv, float viewZ) {
+    const float depthBias = 0.98;
+    vec3 viewPosition = getViewPosition(uv, viewZ);
+    return (viewMatrixInverse * vec4(viewPosition * depthBias, 1)).xyz;
+  }
+`
+
 const renderer = new THREE.WebGLRenderer({ reversedDepthBuffer: true })
 renderer.toneMapping = THREE.ACESFilmicToneMapping
 document.body.appendChild(renderer.domElement)
@@ -255,23 +292,7 @@ scene.traverse((node) => {
           'void main',
           /* glsl */ `
             layout(location = 1) out vec4 gNormal;
-
-            // https://jcgt.org/published/0003/02/01/paper.pdf
-            vec2 signNotZero(vec2 v) {
-              return vec2((v.x >= 0.0) ? +1.0 : -1.0, (v.y >= 0.0) ? +1.0 : -1.0);
-            }
-            vec2 octEncode(vec3 n) {
-              vec2 p = n.xy * (1.0 / (abs(n.x) + abs(n.y) + abs(n.z)));
-              p = (n.z <= 0.0) ? ((1.0 - abs(p.yx)) * signNotZero(p)) : p;
-              return p * 0.5 + 0.5;
-            }
-            vec3 octDecode(vec2 f) {
-              f = f * 2.0 - 1.0;
-              vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
-              if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * signNotZero(n.xy);
-              return normalize(n);
-            }
-
+            #include <normal_methods>
             void main
           `,
         )
@@ -322,21 +343,17 @@ const rcMaterial = new THREE.ShaderMaterial({
     DEPTH: '' + geometries.length,
   },
   uniforms: {
-    resolution: { value: resolution },
     resolutionPOT: { value: resolutionPOT },
     intervalLength: { value: BASE_INTERVAL_LENGTH },
     probeSpacing: { value: PROBE_SPACING },
     cascadeLevel: { value: 0 },
     numCascades: { value: 0 },
     cascadeTexture: { value: null },
-    albedoTexture: { value: gBufferTarget.textures[0] },
     depthTexture: { value: gBufferTarget.depthTexture }, // TODO: use Hi-Z min/max
-    normalTexture: { value: gBufferTarget.textures[1] },
     bvh: { value: bvhUniform },
     idAttribute: { value: idAttribute },
     materials: { value: materials },
     viewMatrixInverse: { value: camera.matrixWorld },
-    doComposite: { value: false },
   },
   vertexShader: /* glsl */ `
     out vec2 vUv;
@@ -347,141 +364,29 @@ const rcMaterial = new THREE.ShaderMaterial({
     }
   `,
   fragmentShader: /* glsl */ `
-    ${bvhShaders}
+    #include <bvh>
 
     struct Material {
       vec3 emissive;
     };
     uniform Material[DEPTH] materials;
 
-    uniform vec2 resolution;
     uniform vec2 resolutionPOT;
     uniform float intervalLength;
     uniform int probeSpacing;
     uniform int cascadeLevel;
     uniform int numCascades;
     uniform sampler2D cascadeTexture;
-    uniform sampler2D albedoTexture;
     uniform sampler2D depthTexture;
-    uniform sampler2D normalTexture;
 
     uniform mat4 projectionMatrix;
     uniform mat4 viewMatrixInverse;
     uniform usampler2D idAttribute;
     uniform BVH bvh;
-    uniform bool doComposite;
-    in vec2 vUv;
-    in vec3 vPosition;
-    in vec4 vClip;
 
     #include <common>
-    #include <dithering_pars_fragment>
-    #undef F_Schlick
-
-    // Schlick 1994, "An Inexpensive BRDF Model for Physically-Based Rendering"
-    // Karis 2013, "Real Shading in Unreal Engine 4"
-    vec3 F_Schlick(float LoH, vec3 f0, vec3 f90) {
-      float w = exp2(LoH * (-5.55473 * LoH - 6.98316));
-      return mix(f0, f90, w);
-    }
-
-    // Walter 2007, "Microfacet Models for Refraction through Rough Surfaces"
-    float D_GGX(float NoH, float a) {
-      float a2 = a * a;
-      float f = (NoH * a2 - NoH) * NoH + 1.0;
-      return a2 / (PI * f * f);
-    }
-
-    // Heitz 2014, "Understanding the Masking-Shadowing Function in Microfacet-Based BRDFs"
-    float V_SmithGGXCorrelated(float NoV, float NoL, float a) {
-      float a2 = a * a;
-      float GGXL = NoV * sqrt((-NoL * a2 + NoL) * NoL + a2);
-      float GGXV = NoL * sqrt((-NoV * a2 + NoV) * NoV + a2);
-      return 0.5 / (GGXV + GGXL);
-    }
-
-    // Burley 2012, "Physically-Based Shading at Disney"
-    float Fd_Burley(float NoV, float NoL, float LoH, float a) {
-      // Lagarde 2015, "Moving Frostbite to Physically Based Rendering"
-      float energyBias = mix(0.0, 0.5, a);
-      float energyFactor = mix(1.0, 1.0 / 1.51, a);
-
-      float f90 = energyBias + 2.0 * (LoH * LoH) * a;
-
-      float lightScatter = F_Schlick(NoL, 1.0, f90);
-      float viewScatter = F_Schlick(NoV, 1.0, f90);
-
-      return lightScatter * viewScatter * energyFactor * (1.0 / PI);
-    }
-
-    // https://unrealengine.com/en-US/blog/physically-based-shading-on-mobile
-    vec2 F_AB(float a, float NoV) {
-      const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-      const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
-      vec4 r = a * c0 + c1;
-      float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
-      return vec2(-1.04, 1.04) * a004 + r.zw;
-    }
-
-    // Lagarde 2015, "Moving Frostbite to Physically Based Rendering"
-    vec3 Frostbite_BRDF(vec3 V, vec3 N, vec3 L, vec3 albedo, float roughness, float metalness, vec3 F0) {
-      vec3 H = normalize(V + L);
-
-      float NoV = max(dot(N, V), 0.001);
-      float NoL = max(dot(N, L), 0.0);
-      float NoH = max(dot(N, H), 0.0);
-      float LoH = max(dot(L, H), 0.0);
-
-      float alpha = roughness * roughness;
-
-      float D = D_GGX(NoH, alpha);
-      float V_G = V_SmithGGXCorrelated(NoV, NoL, alpha);
-      vec3 F = F_Schlick(LoH, F0, vec3(1));
-
-      vec3 Fr = D * V_G * F;
-
-      // Kulla 2017, "Revisiting Physically Based Shading at Imageworks"
-      // vec2 F_ab = F_AB(alpha, NoV);
-      // vec3 energyCompensation = 1.0 + F0 * (1.0 / F_ab.x - 1.0);
-      // Fr *= energyCompensation;
-
-      vec3 Fd = albedo * Fd_Burley(NoV, NoL, LoH, roughness);
-
-      return ((1.0 - metalness) * Fd + Fr) * NoL;
-    }
-
-    // https://jcgt.org/published/0003/02/01/paper.pdf
-    vec2 signNotZero(vec2 v) {
-      return vec2((v.x >= 0.0) ? +1.0 : -1.0, (v.y >= 0.0) ? +1.0 : -1.0);
-    }
-    vec2 octEncode(vec3 n) {
-      vec2 p = n.xy * (1.0 / (abs(n.x) + abs(n.y) + abs(n.z)));
-      p = (n.z <= 0.0) ? ((1.0 - abs(p.yx)) * signNotZero(p)) : p;
-      return p * 0.5 + 0.5;
-    }
-    vec3 octDecode(vec2 f) {
-      f = f * 2.0 - 1.0;
-      vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
-      if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * signNotZero(n.xy);
-      return normalize(n);
-    }
-
-    // https://twitter.com/SebAaltonen/status/1772577195338113454
-    float linearizeDepth(float depth) {
-      #ifndef USE_REVERSED_DEPTH_BUFFER
-        depth = depth * 2.0 - 1.0;
-      #endif
-      return -projectionMatrix[3][2] / (projectionMatrix[2][2] + depth);
-    }
-    vec3 getViewPosition(vec2 uv, float viewZ) {
-      vec2 halfTanFov = 1.0 / vec2(projectionMatrix[0][0], projectionMatrix[1][1]);
-      return vec3(-halfTanFov * (uv * 2.0 - 1.0) * viewZ, viewZ);
-    }
-    vec3 getWorldPosition(vec2 uv, float viewZ) {
-      const float depthBias = 0.98;
-      vec3 viewPosition = getViewPosition(uv, viewZ);
-      return (viewMatrixInverse * vec4(viewPosition * depthBias, 1)).xyz;
-    }
+    #include <normal_methods>
+    #include <depth_methods>
 
     vec3 getEnvColor(vec3 rayDir) {
       return vec3(0);
@@ -574,19 +479,20 @@ const rcMaterial = new THREE.ShaderMaterial({
       return offsets[offsetIndex];
     }
 
-    vec4 trace(ivec2 coord) {
+    void main() {
       // Probe parameters for cascade N
+      ivec2 pixel = ivec2(gl_FragCoord.xy);
       int tileSize = probeSpacing * (1 << cascadeLevel);
       int raysPerDim = (1 << (cascadeLevel + 2));
       ivec2 probeGridSize = (ivec2(resolutionPOT) + tileSize - 1) / tileSize;
 
       // Interval parameters at cascade N
-      vec2 probeUV = (vec2(coord % probeGridSize) + 0.5) / vec2(probeGridSize);
+      vec2 probeUV = (vec2(pixel % probeGridSize) + 0.5) / vec2(probeGridSize);
       float probeDepth = linearizeDepth(textureLod(depthTexture, probeUV, float(cascadeLevel)).r);
       vec3 worldPos = getWorldPosition(probeUV, probeDepth);
 
       // Interval direction at cascade N
-      vec2 rayUV = (vec2(coord / probeGridSize) + 0.5) / float(raysPerDim);
+      vec2 rayUV = (vec2(pixel / probeGridSize) + 0.5) / float(raysPerDim);
       vec3 rayDir = octDecode(rayUV);
 
       // Trace radiance interval at cascade N
@@ -650,13 +556,146 @@ const rcMaterial = new THREE.ShaderMaterial({
         }
       }
 
-      return vec4(radiance, 1);
+      gl_FragColor = vec4(radiance, 1);
+    }
+  `,
+})
+
+const rcPass = new THREE.Mesh(undefined, rcMaterial)
+rcPass.geometry.setDrawRange(0, 3)
+rcPass.frustumCulled = false
+
+const compositeMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    resolution: { value: resolution },
+    resolutionPOT: { value: resolutionPOT },
+    cascadeTexture: { value: null },
+    albedoTexture: { value: gBufferTarget.textures[0] },
+    depthTexture: { value: gBufferTarget.depthTexture }, // TODO: use Hi-Z min/max
+    normalTexture: { value: gBufferTarget.textures[1] },
+    viewMatrixInverse: { value: camera.matrixWorld },
+  },
+  vertexShader: /* glsl */ `
+    out vec2 vUv;
+
+    void main() {
+      vUv = vec2(gl_VertexID << 1 & 2, gl_VertexID & 2);
+      gl_Position = vec4(vUv * 2.0 - 1.0, 0, 1);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform vec2 resolution;
+    uniform vec2 resolutionPOT;
+    uniform sampler2D cascadeTexture;
+    uniform sampler2D albedoTexture;
+    uniform sampler2D depthTexture;
+    uniform sampler2D normalTexture;
+
+    uniform mat4 projectionMatrix;
+    uniform mat4 viewMatrixInverse;
+
+    #include <common>
+    #undef F_Schlick
+    #include <normal_methods>
+    #include <depth_methods>
+    #include <dithering_pars_fragment>
+
+    // Schlick 1994, "An Inexpensive BRDF Model for Physically-Based Rendering"
+    // Karis 2013, "Real Shading in Unreal Engine 4"
+    vec3 F_Schlick(float LoH, vec3 f0, vec3 f90) {
+      float w = exp2(LoH * (-5.55473 * LoH - 6.98316));
+      return mix(f0, f90, w);
     }
 
-    vec4 composite(ivec2 coord) {
+    // Walter 2007, "Microfacet Models for Refraction through Rough Surfaces"
+    float D_GGX(float NoH, float a) {
+      float a2 = a * a;
+      float f = (NoH * a2 - NoH) * NoH + 1.0;
+      return a2 / (PI * f * f);
+    }
+
+    // Heitz 2014, "Understanding the Masking-Shadowing Function in Microfacet-Based BRDFs"
+    float V_SmithGGXCorrelated(float NoV, float NoL, float a) {
+      float a2 = a * a;
+      float GGXL = NoV * sqrt((-NoL * a2 + NoL) * NoL + a2);
+      float GGXV = NoL * sqrt((-NoV * a2 + NoV) * NoV + a2);
+      return 0.5 / (GGXV + GGXL);
+    }
+
+    // Burley 2012, "Physically-Based Shading at Disney"
+    float Fd_Burley(float NoV, float NoL, float LoH, float a) {
+      // Lagarde 2015, "Moving Frostbite to Physically Based Rendering"
+      float energyBias = mix(0.0, 0.5, a);
+      float energyFactor = mix(1.0, 1.0 / 1.51, a);
+
+      float f90 = energyBias + 2.0 * (LoH * LoH) * a;
+
+      float lightScatter = F_Schlick(NoL, 1.0, f90);
+      float viewScatter = F_Schlick(NoV, 1.0, f90);
+
+      return lightScatter * viewScatter * energyFactor * (1.0 / PI);
+    }
+
+    // https://unrealengine.com/en-US/blog/physically-based-shading-on-mobile
+    vec2 F_AB(float a, float NoV) {
+      const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+      const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+      vec4 r = a * c0 + c1;
+      float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
+      return vec2(-1.04, 1.04) * a004 + r.zw;
+    }
+
+    // Lagarde 2015, "Moving Frostbite to Physically Based Rendering"
+    vec3 Frostbite_BRDF(vec3 V, vec3 N, vec3 L, vec3 albedo, float roughness, float metalness, vec3 F0) {
+      vec3 H = normalize(V + L);
+
+      float NoV = max(dot(N, V), 0.001);
+      float NoL = max(dot(N, L), 0.0);
+      float NoH = max(dot(N, H), 0.0);
+      float LoH = max(dot(L, H), 0.0);
+
+      float alpha = roughness * roughness;
+
+      float D = D_GGX(NoH, alpha);
+      float V_G = V_SmithGGXCorrelated(NoV, NoL, alpha);
+      vec3 F = F_Schlick(LoH, F0, vec3(1));
+
+      vec3 Fr = D * V_G * F;
+
+      // Kulla 2017, "Revisiting Physically Based Shading at Imageworks"
+      // vec2 F_ab = F_AB(alpha, NoV);
+      // vec3 energyCompensation = 1.0 + F0 * (1.0 / F_ab.x - 1.0);
+      // Fr *= energyCompensation;
+
+      vec3 Fd = albedo * Fd_Burley(NoV, NoL, LoH, roughness);
+
+      return ((1.0 - metalness) * Fd + Fr) * NoL;
+    }
+
+    vec4 getBilinearWeights(vec2 ratio) {
+      return vec4(
+        (1.0 - ratio.x) * (1.0 - ratio.y),
+        ratio.x * (1.0 - ratio.y),
+        (1.0 - ratio.x) * ratio.y,
+        ratio.x * ratio.y
+      );
+    }
+
+    void getBilinearSamples(vec2 baseCoord, out vec4 weights, out ivec2 baseIndex) {
+      vec2 ratio = fract(baseCoord);
+      weights = getBilinearWeights(ratio);
+      baseIndex = ivec2(floor(baseCoord));
+    }
+
+    ivec2 getBilinearOffset(int offsetIndex) {
+      const ivec2 offsets[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+      return offsets[offsetIndex];
+    }
+
+    void main() {
       // TODO: this is a hack and a lazy one
       vec2 offset = floor((resolutionPOT - resolution) * 0.5);
-      vec2 uv = ((vec2(coord) + offset) + 0.5) / resolutionPOT;
+      vec2 uv = ((gl_FragCoord.xy + offset) + 0.5) / resolutionPOT;
 
       vec4 packedAlbedo = texture(albedoTexture, uv);
       vec4 packedNormal = texture(normalTexture, uv);
@@ -676,7 +715,8 @@ const rcMaterial = new THREE.ShaderMaterial({
 
       float currentDepth = textureLod(depthTexture, uv, 0.0).r;
       if (currentDepth == BACKGROUND_DEPTH) {
-        return vec4(0);
+        discard;
+        return;
       }
       currentDepth = linearizeDepth(currentDepth);
 
@@ -720,26 +760,18 @@ const rcMaterial = new THREE.ShaderMaterial({
         radiance += probeRadiance * bilinearWeights[probeIndex];
       }
 
-      return vec4(radiance, 1);
-    }
-
-    void main() {
-      if (doComposite) {
-        gl_FragColor = composite(ivec2(gl_FragCoord.xy));
-        #include <colorspace_fragment>
-        #include <tonemapping_fragment>
-        #include <dithering_fragment>
-      } else {
-        gl_FragColor = trace(ivec2(gl_FragCoord.xy));
-      }
+      gl_FragColor = vec4(radiance, 1);
+      #include <colorspace_fragment>
+      #include <tonemapping_fragment>
+      #include <dithering_fragment>
     }
   `,
   dithering: true,
 })
 
-const rcPass = new THREE.Mesh(undefined, rcMaterial)
-rcPass.geometry.setDrawRange(0, 3)
-rcPass.frustumCulled = false
+const compositePass = new THREE.Mesh(undefined, compositeMaterial)
+compositePass.geometry.setDrawRange(0, 3)
+compositePass.frustumCulled = false
 
 let NUM_CASCADES = 0
 const cascadeTargets = [new THREE.WebGLRenderTarget(), new THREE.WebGLRenderTarget()]
@@ -778,7 +810,6 @@ renderer.setAnimationLoop(() => {
   renderer.setRenderTarget(gBufferTarget)
   renderer.render(scene, camera)
 
-  rcMaterial.uniforms.doComposite.value = false
   for (let i = NUM_CASCADES - 1; i >= 0; i--) {
     const [read, write] = cascadeTargets.reverse()
     renderer.setRenderTarget(write)
@@ -788,7 +819,6 @@ renderer.setAnimationLoop(() => {
   }
 
   renderer.setRenderTarget(null)
-  rcMaterial.uniforms.doComposite.value = true
-  rcMaterial.uniforms.cascadeTexture.value = cascadeTargets[1].texture
-  renderer.render(rcPass, camera)
+  compositeMaterial.uniforms.cascadeTexture.value = cascadeTargets[1].texture
+  renderer.render(compositePass, camera)
 })
