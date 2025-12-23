@@ -2,15 +2,7 @@ import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import {
-  MeshBVH,
-  MeshBVHUniformStruct,
-  FloatVertexAttributeTexture,
-  UIntVertexAttributeTexture,
-  BVHShaderGLSL,
-  SAH,
-} from 'three-mesh-bvh'
-import raymarch from './raymarch.glsl?raw'
+import { MeshBVH, MeshBVHUniformStruct, UIntVertexAttributeTexture, BVHShaderGLSL, SAH } from 'three-mesh-bvh'
 
 function mergeGeometries(geometries) {
   let count = 0
@@ -67,182 +59,161 @@ function mergeGeometries(geometries) {
   return geometry
 }
 
+// Modified to support min/max ray interval. Min is ignored to avoid misses with multi-bounce tracing.
+// https://github.com/gkjohnson/three-mesh-bvh/blob/master/src/gpu/glsl/bvh_ray_functions.glsl.js
+const bvhShaders =
+  BVHShaderGLSL.common_functions +
+  BVHShaderGLSL.bvh_struct_definitions +
+  BVHShaderGLSL.bvh_ray_functions +
+  /* glsl */ `
+  bool intersectTrianglesInterval(
+    // geometry info and triangle range
+    sampler2D positionAttr, usampler2D indexAttr, uint offset, uint count,
+
+    // ray
+    vec3 rayOrigin, vec3 rayDirection, vec2 rayInterval,
+
+    // outputs
+    inout float minDistance, inout uvec4 faceIndices, inout vec3 faceNormal, inout vec3 barycoord,
+    inout float side, inout float dist
+  ) {
+
+    bool found = false;
+    vec3 localBarycoord, localNormal;
+    float localDist, localSide;
+    for ( uint i = offset, l = offset + count; i < l; i ++ ) {
+
+      uvec3 indices = uTexelFetch1D( indexAttr, i ).xyz;
+      vec3 a = texelFetch1D( positionAttr, indices.x ).rgb;
+      vec3 b = texelFetch1D( positionAttr, indices.y ).rgb;
+      vec3 c = texelFetch1D( positionAttr, indices.z ).rgb;
+
+      if (
+        intersectsTriangle( rayOrigin, rayDirection, a, b, c, localBarycoord, localNormal, localDist, localSide )
+        && localDist < minDistance
+        && localDist < rayInterval.y
+      ) {
+
+        found = true;
+        minDistance = localDist;
+
+        faceIndices = uvec4( indices.xyz, i );
+        faceNormal = localNormal;
+
+        side = localSide;
+        barycoord = localBarycoord;
+        dist = localDist;
+
+      }
+
+    }
+
+    return found;
+
+  }
+  // use a macro to hide the fact that we need to expand the struct into separate fields
+  #define\
+    bvhIntersectFirstHitInterval(\
+      bvh,\
+      rayOrigin, rayDirection, rayInterval, faceIndices, faceNormal, barycoord, side, dist\
+    )\
+    _bvhIntersectFirstHitInterval(\
+      bvh.position, bvh.index, bvh.bvhBounds, bvh.bvhContents,\
+      rayOrigin, rayDirection, rayInterval, faceIndices, faceNormal, barycoord, side, dist\
+    )
+  bool _bvhIntersectFirstHitInterval(
+    // bvh info
+    sampler2D bvh_position, usampler2D bvh_index, sampler2D bvh_bvhBounds, usampler2D bvh_bvhContents,
+
+    // ray
+    vec3 rayOrigin, vec3 rayDirection, vec2 rayInterval,
+
+    // output variables split into separate variables due to output precision
+    inout uvec4 faceIndices, inout vec3 faceNormal, inout vec3 barycoord,
+    inout float side, inout float dist
+  ) {
+
+    // stack needs to be twice as long as the deepest tree we expect because
+    // we push both the left and right child onto the stack every traversal
+    int ptr = 0;
+    uint stack[ BVH_STACK_DEPTH ];
+    stack[ 0 ] = 0u;
+
+    float triangleDistance = INFINITY;
+    bool found = false;
+    while ( ptr > - 1 && ptr < BVH_STACK_DEPTH ) {
+
+      uint currNodeIndex = stack[ ptr ];
+      ptr --;
+
+      // check if we intersect the current bounds
+      float boundsHitDistance;
+      if (
+        ! intersectsBVHNodeBounds( rayOrigin, rayDirection, bvh_bvhBounds, currNodeIndex, boundsHitDistance )
+        || boundsHitDistance > triangleDistance
+        || boundsHitDistance > rayInterval.y
+      ) {
+
+        continue;
+
+      }
+
+      uvec2 boundsInfo = uTexelFetch1D( bvh_bvhContents, currNodeIndex ).xy;
+      bool isLeaf = bool( boundsInfo.x & 0xffff0000u );
+
+      if ( isLeaf ) {
+
+        uint count = boundsInfo.x & 0x0000ffffu;
+        uint offset = boundsInfo.y;
+
+        found = intersectTrianglesInterval(
+          bvh_position, bvh_index, offset, count,
+          rayOrigin, rayDirection, rayInterval, triangleDistance,
+          faceIndices, faceNormal, barycoord, side, dist
+        ) || found;
+
+      } else {
+
+        uint leftIndex = currNodeIndex + 1u;
+        uint splitAxis = boundsInfo.x & 0x0000ffffu;
+        uint rightIndex = boundsInfo.y;
+
+        bool leftToRight = rayDirection[ splitAxis ] >= 0.0;
+        uint c1 = leftToRight ? leftIndex : rightIndex;
+        uint c2 = leftToRight ? rightIndex : leftIndex;
+
+        // set c2 in the stack so we traverse it later. We need to keep track of a pointer in
+        // the stack while we traverse. The second pointer added is the one that will be
+        // traversed first
+        ptr ++;
+        stack[ ptr ] = c2;
+
+        ptr ++;
+        stack[ ptr ] = c1;
+
+      }
+
+    }
+
+    return found;
+
+  }
+`
+
 const renderer = new THREE.WebGLRenderer({ reversedDepthBuffer: true })
 renderer.toneMapping = THREE.ACESFilmicToneMapping
 document.body.appendChild(renderer.domElement)
 
 THREE.Texture.DEFAULT_ANISOTROPY = renderer.capabilities.getMaxAnisotropy()
 
-const camera = new THREE.PerspectiveCamera(45)
-camera.position.set(-15.243219016806629, 11.34248093238367, 15.704581339990346)
+const camera = new THREE.PerspectiveCamera(95)
+camera.position.set(-0.8706605684028507, 2.2165019092459364, 3.070496327098717)
 
 const controls = new OrbitControls(camera, renderer.domElement)
-controls.target.set(-0.6875849686006049, 0.5045234945893274, -0.09662569895990651)
+controls.target.set(-0.5092487010358047, 1.097776895374574, -0.3392563821659754)
 controls.update()
 
 const scene = new THREE.Scene()
-
-const floor0 = new THREE.Mesh(
-  new THREE.PlaneGeometry(10, 10),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.1, roughness: 0.2 }),
-)
-floor0.rotation.x = Math.PI / -2
-floor0.position.y = -0.5
-floor0.position.x = 5
-floor0.position.z = 5
-scene.add(floor0)
-
-const floor1 = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), new THREE.MeshStandardMaterial({ color: 0x808080 }))
-floor1.rotation.x = Math.PI / -2
-floor1.position.y = -0.5
-floor1.position.x = -5
-floor1.position.z = 5
-scene.add(floor1)
-
-const floor2 = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), new THREE.MeshStandardMaterial({ color: 0x808080 }))
-floor2.rotation.x = Math.PI / -2
-floor2.position.y = -0.5
-floor2.position.x = 5
-floor2.position.z = -5
-scene.add(floor2)
-
-const floor3 = new THREE.Mesh(
-  new THREE.PlaneGeometry(10, 10),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.1, roughness: 0.6 }),
-)
-floor3.rotation.x = Math.PI / -2
-floor3.position.y = -0.5
-floor3.position.x = -5
-floor3.position.z = -5
-scene.add(floor3)
-
-const corner = new THREE.Mesh(
-  new THREE.BoxGeometry(),
-  new THREE.MeshStandardMaterial({ emissive: 0x00ff00, emissiveIntensity: 10 }),
-)
-corner.position.x = -9.5
-corner.position.z = -11.0
-scene.add(corner)
-
-const overhead = new THREE.Mesh(
-  new THREE.PlaneGeometry(8, 20),
-  new THREE.MeshStandardMaterial({ emissive: 0xffffff, emissiveIntensity: 8, side: THREE.DoubleSide }),
-)
-overhead.position.y = 8
-overhead.rotation.x = Math.PI / 2
-scene.add(overhead)
-
-const emissiveLeft = new THREE.Mesh(
-  new THREE.BoxGeometry(1, 1, 12),
-  new THREE.MeshStandardMaterial({ emissive: 0xffffff, emissiveIntensity: 6 }),
-)
-emissiveLeft.position.x = -6
-scene.add(emissiveLeft)
-
-const emissiveRight = new THREE.Mesh(
-  new THREE.BoxGeometry(1, 1, 12),
-  new THREE.MeshStandardMaterial({ emissive: 0xffffff, emissiveIntensity: 6 }),
-)
-emissiveRight.position.x = 6
-scene.add(emissiveRight)
-
-const metalSphere0 = new THREE.Mesh(
-  new THREE.SphereGeometry(0.5),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 1.0, roughness: 0.1 }),
-)
-metalSphere0.position.x = 2
-metalSphere0.position.z = -3.75
-scene.add(metalSphere0)
-
-const metalSphere1 = new THREE.Mesh(
-  new THREE.SphereGeometry(0.5),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 1.0, roughness: 0.2 }),
-)
-metalSphere1.position.x = 2
-metalSphere1.position.z = -2.25
-scene.add(metalSphere1)
-
-const metalSphere2 = new THREE.Mesh(
-  new THREE.SphereGeometry(0.5),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 1.0, roughness: 0.4 }),
-)
-metalSphere2.position.x = 2
-metalSphere2.position.z = -0.75
-scene.add(metalSphere2)
-
-const metalSphere3 = new THREE.Mesh(
-  new THREE.SphereGeometry(0.5),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 1.0, roughness: 0.6 }),
-)
-metalSphere3.position.x = 2
-metalSphere3.position.z = 0.75
-scene.add(metalSphere3)
-
-const metalSphere4 = new THREE.Mesh(
-  new THREE.SphereGeometry(0.5),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 1.0, roughness: 0.8 }),
-)
-metalSphere4.position.x = 2
-metalSphere4.position.z = 2.25
-scene.add(metalSphere4)
-
-const metalSphere5 = new THREE.Mesh(
-  new THREE.SphereGeometry(0.5),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 1.0, roughness: 1.0 }),
-)
-metalSphere5.position.x = 2
-metalSphere5.position.z = 3.75
-scene.add(metalSphere5)
-
-const dielectricSphere0 = new THREE.Mesh(
-  new THREE.SphereGeometry(0.5),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.0, roughness: 0.1 }),
-)
-dielectricSphere0.position.x = -2
-dielectricSphere0.position.z = -3.75
-scene.add(dielectricSphere0)
-
-const dielectricSphere1 = new THREE.Mesh(
-  new THREE.SphereGeometry(0.5),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.0, roughness: 0.2 }),
-)
-dielectricSphere1.position.x = -2
-dielectricSphere1.position.z = -2.25
-scene.add(dielectricSphere1)
-
-const dielectricSphere2 = new THREE.Mesh(
-  new THREE.SphereGeometry(0.5),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.0, roughness: 0.4 }),
-)
-dielectricSphere2.position.x = -2
-dielectricSphere2.position.z = -0.75
-scene.add(dielectricSphere2)
-
-const dielectricSphere3 = new THREE.Mesh(
-  new THREE.SphereGeometry(0.5),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.0, roughness: 0.6 }),
-)
-dielectricSphere3.position.x = -2
-dielectricSphere3.position.z = 0.75
-scene.add(dielectricSphere3)
-
-const dielectricSphere4 = new THREE.Mesh(
-  new THREE.SphereGeometry(0.5),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.0, roughness: 0.8 }),
-)
-dielectricSphere4.position.x = -2
-dielectricSphere4.position.z = 2.25
-scene.add(dielectricSphere4)
-
-const dielectricSphere5 = new THREE.Mesh(
-  new THREE.SphereGeometry(0.5),
-  new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.0, roughness: 1.0 }),
-)
-dielectricSphere5.position.x = -2
-dielectricSphere5.position.z = 3.75
-scene.add(dielectricSphere5)
-
-scene.clear()
 
 const gltfLoader = new GLTFLoader()
 const dracoLoader = new DRACOLoader()
@@ -252,22 +223,14 @@ gltfLoader.setDRACOLoader(dracoLoader)
 const gltf = await gltfLoader.loadAsync('sponza-cube-test.glb')
 scene.add(gltf.scene)
 
-camera.position.set(-0.8706605684028507, 2.2165019092459364, 3.070496327098717)
-camera.fov = 95
-camera.updateProjectionMatrix()
-
-controls.target.set(-0.5092487010358047, 1.097776895374574, -0.3392563821659754)
-controls.update()
-
 const geometries = []
 const materials = []
-const bitmaps = []
 
 scene.updateMatrixWorld()
 scene.traverse((node) => {
   if (node.isMesh && node.visible) {
     const geometryId = geometries.length
-    const geometry = node.geometry.clone()
+    const geometry = node.geometry.clone() // TODO: this is a hack and won't scale well
     geometry.setAttribute('id', new THREE.BufferAttribute(new Uint32Array(geometry.index.count).fill(geometryId), 1))
     geometry.applyMatrix4(node.matrixWorld)
     geometries.push(geometry)
@@ -276,18 +239,8 @@ scene.traverse((node) => {
       (node.material.emissive.r > 0 || node.material.emissive.g > 0 || node.material.emissive.b > 0) &&
       node.material.emissiveIntensity > 0
 
-    let mapIndex = -1
-    if (node.material.map) {
-      mapIndex = bitmaps.length
-      bitmaps.push(node.material.map.source.data)
-    }
-
-    materials.push({
-      emissive: new THREE.Color(node.material.emissive).multiplyScalar(node.material.emissiveIntensity),
-      map: mapIndex,
-      metalness: node.material.metalness,
-      roughness: node.material.roughness,
-    })
+    const emissive = new THREE.Color(node.material.emissive).multiplyScalar(node.material.emissiveIntensity)
+    materials.push({ emissive }) // TODO: Adreno might not like this
 
     // TODO: add ior & anisotropy?
     node.material = node.material.clone()
@@ -338,34 +291,6 @@ scene.traverse((node) => {
   }
 })
 
-const width = 512
-const height = 512
-const layerSize = width * height * 4
-const data = new Uint8Array(layerSize * bitmaps.length)
-
-const canvas = new OffscreenCanvas(width, height)
-const ctx = canvas.getContext('2d', { willReadFrequently: true })
-
-for (let i = 0; i < bitmaps.length; i++) {
-  const bitmap = bitmaps[i]
-
-  ctx.clearRect(0, 0, width, height)
-  ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height, 0, 0, width, height)
-
-  const imageData = ctx.getImageData(0, 0, width, height)
-  data.set(imageData.data, i * layerSize)
-}
-
-const texture = new THREE.DataArrayTexture(data, width, height, bitmaps.length)
-texture.format = THREE.RGBAFormat
-texture.type = THREE.UnsignedByteType
-texture.minFilter = THREE.LinearFilter
-texture.magFilter = THREE.LinearFilter
-texture.wrapS = THREE.RepeatWrapping
-texture.wrapT = THREE.RepeatWrapping
-texture.unpackAlignment = 1
-texture.needsUpdate = true
-
 const hizMaterial = new THREE.ShaderMaterial({
   uniforms: {
     depthTexture: { value: null },
@@ -414,29 +339,28 @@ const hizPass = new THREE.Mesh(undefined, hizMaterial)
 hizPass.geometry.setDrawRange(0, 3)
 hizPass.frustumCulled = false
 
+const resolution = new THREE.Vector2(0, 0)
+const resolutionPOT = new THREE.Vector2(0, 0)
+
 const rcMaterial = new THREE.ShaderMaterial({
   defines: {
     DEPTH: '' + geometries.length,
-    NUM_CASCADES: '0',
   },
   uniforms: {
-    resolution: { value: new THREE.Vector2() },
-    resolutionPOT: { value: new THREE.Vector2() },
+    resolution: { value: resolution },
+    resolutionPOT: { value: resolutionPOT },
     probeSpacing: { value: 4 },
     cascadeLevel: { value: 0 },
-    intervalLength: { value: 1.0 },
+    numCascades: { value: 0 },
+    intervalLength: { value: 0.001 },
     cascadeTexture: { value: null },
     albedoTexture: { value: null },
     depthTexture: { value: null },
     normalTexture: { value: null },
     bvh: { value: new MeshBVHUniformStruct() },
     idAttribute: { value: new UIntVertexAttributeTexture() },
-    normalAttribute: { value: new FloatVertexAttributeTexture() },
-    uvAttribute: { value: new FloatVertexAttributeTexture() },
-    map: { value: texture },
     materials: { value: materials },
     viewMatrixInverse: { value: camera.matrixWorld },
-    numBounces: { value: 1 },
     doComposite: { value: false },
   },
   vertexShader: /* glsl */ `
@@ -448,15 +372,10 @@ const rcMaterial = new THREE.ShaderMaterial({
     }
   `,
   fragmentShader: /* glsl */ `
-    ${BVHShaderGLSL.common_functions}
-    ${BVHShaderGLSL.bvh_struct_definitions}
-    ${BVHShaderGLSL.bvh_ray_functions}
+    ${bvhShaders}
 
     struct Material {
       vec3 emissive;
-      int map;
-      float metalness;
-      float roughness;
     };
     uniform Material[DEPTH] materials;
 
@@ -464,6 +383,7 @@ const rcMaterial = new THREE.ShaderMaterial({
     uniform vec2 resolutionPOT;
     uniform int probeSpacing;
     uniform int cascadeLevel;
+    uniform int numCascades;
     uniform float intervalLength;
     uniform sampler2D cascadeTexture;
     uniform sampler2D albedoTexture;
@@ -472,12 +392,8 @@ const rcMaterial = new THREE.ShaderMaterial({
 
     uniform mat4 projectionMatrix;
     uniform mat4 viewMatrixInverse;
-    uniform sampler2D normalAttribute;
-    uniform sampler2D uvAttribute;
     uniform usampler2D idAttribute;
-    uniform sampler2DArray map;
     uniform BVH bvh;
-    uniform int numBounces;
     uniform bool doComposite;
     in vec2 vUv;
     in vec3 vPosition;
@@ -610,235 +526,24 @@ const rcMaterial = new THREE.ShaderMaterial({
       vec3 color;
     };
 
-    // Modified to support min/max ray interval. Min is ignored to avoid misses with multi-bounce tracing.
-    // https://github.com/gkjohnson/three-mesh-bvh/blob/master/src/gpu/glsl/bvh_ray_functions.glsl.js
-    bool intersectTrianglesInterval(
-      // geometry info and triangle range
-      sampler2D positionAttr, usampler2D indexAttr, uint offset, uint count,
-
-      // ray
-      vec3 rayOrigin, vec3 rayDirection, vec2 rayInterval,
-
-      // outputs
-      inout float minDistance, inout uvec4 faceIndices, inout vec3 faceNormal, inout vec3 barycoord,
-      inout float side, inout float dist
-    ) {
-
-      bool found = false;
-      vec3 localBarycoord, localNormal;
-      float localDist, localSide;
-      for ( uint i = offset, l = offset + count; i < l; i ++ ) {
-
-        uvec3 indices = uTexelFetch1D( indexAttr, i ).xyz;
-        vec3 a = texelFetch1D( positionAttr, indices.x ).rgb;
-        vec3 b = texelFetch1D( positionAttr, indices.y ).rgb;
-        vec3 c = texelFetch1D( positionAttr, indices.z ).rgb;
-
-        if (
-          intersectsTriangle( rayOrigin, rayDirection, a, b, c, localBarycoord, localNormal, localDist, localSide )
-          && localDist < minDistance
-          && localDist < rayInterval.y
-        ) {
-
-          found = true;
-          minDistance = localDist;
-
-          faceIndices = uvec4( indices.xyz, i );
-          faceNormal = localNormal;
-
-          side = localSide;
-          barycoord = localBarycoord;
-          dist = localDist;
-
-        }
-
-      }
-
-      return found;
-
-    }
-    // use a macro to hide the fact that we need to expand the struct into separate fields
-    #define\
-      bvhIntersectFirstHitInterval(\
-        bvh,\
-        rayOrigin, rayDirection, rayInterval, faceIndices, faceNormal, barycoord, side, dist\
-      )\
-      _bvhIntersectFirstHitInterval(\
-        bvh.position, bvh.index, bvh.bvhBounds, bvh.bvhContents,\
-        rayOrigin, rayDirection, rayInterval, faceIndices, faceNormal, barycoord, side, dist\
-      )
-    bool _bvhIntersectFirstHitInterval(
-      // bvh info
-      sampler2D bvh_position, usampler2D bvh_index, sampler2D bvh_bvhBounds, usampler2D bvh_bvhContents,
-
-      // ray
-      vec3 rayOrigin, vec3 rayDirection, vec2 rayInterval,
-
-      // output variables split into separate variables due to output precision
-      inout uvec4 faceIndices, inout vec3 faceNormal, inout vec3 barycoord,
-      inout float side, inout float dist
-    ) {
-
-      // stack needs to be twice as long as the deepest tree we expect because
-      // we push both the left and right child onto the stack every traversal
-      int ptr = 0;
-      uint stack[ BVH_STACK_DEPTH ];
-      stack[ 0 ] = 0u;
-
-      float triangleDistance = INFINITY;
-      bool found = false;
-      while ( ptr > - 1 && ptr < BVH_STACK_DEPTH ) {
-
-        uint currNodeIndex = stack[ ptr ];
-        ptr --;
-
-        // check if we intersect the current bounds
-        float boundsHitDistance;
-        if (
-          ! intersectsBVHNodeBounds( rayOrigin, rayDirection, bvh_bvhBounds, currNodeIndex, boundsHitDistance )
-          || boundsHitDistance > triangleDistance
-          || boundsHitDistance > rayInterval.y
-        ) {
-
-          continue;
-
-        }
-
-        uvec2 boundsInfo = uTexelFetch1D( bvh_bvhContents, currNodeIndex ).xy;
-        bool isLeaf = bool( boundsInfo.x & 0xffff0000u );
-
-        if ( isLeaf ) {
-
-          uint count = boundsInfo.x & 0x0000ffffu;
-          uint offset = boundsInfo.y;
-
-          found = intersectTrianglesInterval(
-            bvh_position, bvh_index, offset, count,
-            rayOrigin, rayDirection, rayInterval, triangleDistance,
-            faceIndices, faceNormal, barycoord, side, dist
-          ) || found;
-
-        } else {
-
-          uint leftIndex = currNodeIndex + 1u;
-          uint splitAxis = boundsInfo.x & 0x0000ffffu;
-          uint rightIndex = boundsInfo.y;
-
-          bool leftToRight = rayDirection[ splitAxis ] >= 0.0;
-          uint c1 = leftToRight ? leftIndex : rightIndex;
-          uint c2 = leftToRight ? rightIndex : leftIndex;
-
-          // set c2 in the stack so we traverse it later. We need to keep track of a pointer in
-          // the stack while we traverse. The second pointer added is the one that will be
-          // traversed first
-          ptr ++;
-          stack[ ptr ] = c2;
-
-          ptr ++;
-          stack[ ptr ] = c1;
-
-        }
-
-      }
-
-      return found;
-
-    }
-
     bool traceScene(inout Ray ray, out Hit hit) {
-      vec3 throughput = vec3(1);
-      bool hitAnything = false;
+      vec3 rayPosition = ray.origin + ray.direction * ray.minDistance;
+      vec2 rayInterval = vec2(ray.minDistance, ray.maxDistance);
 
-      vec3 probePosition = ray.origin;
+      uvec4 faceIndices = uvec4(0u);
+      vec3 faceNormal = vec3(0);
+      vec3 barycoord = vec3(0);
+      float side = 1.0;
+      float dist = 0.0;
 
-      for (int bounce = 0; bounce < 4; bounce++) {
-        vec3 rayPosition = ray.origin + ray.direction * ray.minDistance;
+      bool isHit = bvhIntersectFirstHitInterval(bvh, rayPosition, ray.direction, rayInterval, faceIndices, faceNormal, barycoord, side, dist);
+      if (dist > ray.maxDistance || !isHit) return false;
 
-        uvec4 faceIndices = uvec4(0u);
-        vec3 faceNormal = vec3(0);
-        vec3 barycoord = vec3(0);
-        float side = 1.0;
-        float dist = 0.0;
+      uint id = uTexelFetch1D(idAttribute, faceIndices.x).r;
+      Material material = materials[id];
+      hit.color = material.emissive;
 
-        vec2 rayInterval = bounce == 0 ? vec2(ray.minDistance, ray.maxDistance) : vec2(0, INFINITY);
-        bool isHit = bvhIntersectFirstHitInterval(bvh, rayPosition, ray.direction, rayInterval, faceIndices, faceNormal, barycoord, side, dist);
-        if (dist > ray.maxDistance) break;
-
-        // On miss, evaluate environment light
-        if (!isHit) {
-          hit.color += throughput * getEnvColor(ray.direction);
-          break;
-        }
-
-        uint id = uTexelFetch1D(idAttribute, faceIndices.x).r;
-        Material material = materials[id];
-        hitAnything = true;
-
-        // Accumulate emission
-        hit.color += throughput * material.emissive;
-
-        // Skip material evaluation if single bounce (direct lighting)
-        if (numBounces == 1) break;
-
-        // Terminate early if hitting a light to avoid multiple light hits
-        if (dot(material.emissive, material.emissive) > 0.0) break;
-
-        // vec3 normal = normalize(faceNormal * side);
-        vec3 normal = textureSampleBarycoord(normalAttribute, barycoord, faceIndices.xyz).xyz;
-
-        // Evaluate BRDF for bounce lighting
-        if (bounce > 0 && material.map != -1) {
-          vec2 uv = textureSampleBarycoord(uvAttribute, barycoord, faceIndices.xyz).xy;
-          vec3 albedo = texture(map, vec3(uv, material.map)).rgb;
-
-          const float ior = 1.5; // TODO: store ior/anisotropy
-          const float dielectricF0 = pow(ior - 1.0, 2.0) / pow(ior + 1.0, 2.0);
-          vec3 F0 = mix(vec3(dielectricF0), albedo, material.metalness);
-
-          vec3 N = normal;
-          vec3 V = -ray.direction;
-          vec3 L = normalize(probePosition - ray.origin);
-
-          throughput *= Frostbite_BRDF(V, N, L, albedo, material.roughness, material.metalness, F0);
-        }
-
-        // Reflect next ray from hit normal
-        vec3 hitPoint = ray.origin + ray.direction * dist;
-        ray.origin = hitPoint + normal * 0.001;
-        ray.direction = reflect(ray.direction, normal);
-        ray.minDistance = 0.001;
-      }
-
-      return hitAnything;
-    }
-
-    #define projectionViewMatrix (projectionMatrix * inverse(viewMatrixInverse))
-    ${raymarch}
-
-    bool traceSceneScreenspace(inout Ray ray, out Hit hit) {
-      DepthRayMarch raymarch = depth_ray_march_new_from_depth(resolutionPOT);
-      raymarch.ray_start_cs = position_world_to_ndc(ray.origin + ray.direction * ray.minDistance);
-      raymarch.ray_end_cs = position_world_to_ndc(ray.origin + ray.direction * ray.maxDistance);
-      raymarch.linear_steps = 16u;
-      raymarch.bisection_steps = 4u;
-      raymarch.use_secant = true;
-      raymarch.depth_thickness_linear_z = intervalLength;
-      raymarch.jitter = 1.0;
-      raymarch.march_behind_surfaces = true;
-      raymarch.use_sloppy_march = true;
-
-      DepthRayMarchResult raymarch_result = depth_ray_march_march(raymarch);
-      if (raymarch_result.hit) {
-        vec4 packedAlbedo = texture(albedoTexture, raymarch_result.hit_uv);
-        vec4 packedNormal = texture(normalTexture, raymarch_result.hit_uv);
-
-        // TODO: multi-bounce
-        // bool isEmissive = dot(packedNormal.rg, packedNormal.rg) < 1e-7;
-        bool isEmissive = packedAlbedo.a < 0.5;
-        if (isEmissive) hit.color = packedAlbedo.rgb;
-      }
-
-      return raymarch_result.hit;
+      return true;
     }
 
     // https://www.shadertoy.com/view/4XXSWS
@@ -876,11 +581,7 @@ const rcMaterial = new THREE.ShaderMaterial({
     }
 
     vec2 getIntervalRange(int cascadeLevel) {
-      // PI4 is the surface area of a unit sphere
-      const float maxSolidAngle = 0.001;
-      const float raysPerDim0 = 4.0;
-      const float baseIntervalLength = maxSolidAngle * (raysPerDim0 * raysPerDim0) / (PI * 4.0);
-      return intervalLength * baseIntervalLength * vec2(getIntervalScale(cascadeLevel), getIntervalScale(cascadeLevel + 1));
+      return intervalLength * vec2(getIntervalScale(cascadeLevel), getIntervalScale(cascadeLevel + 1));
     }
 
     vec4 getBilinearWeights(vec2 ratio) {
@@ -929,7 +630,6 @@ const rcMaterial = new THREE.ShaderMaterial({
 
       Hit hit;
       bool isHit = traceScene(ray, hit);
-      // bool isHit = traceSceneScreenspace(ray, hit);
 
       // Sample cascade N radiance
       vec3 radiance = vec3(0, 0, 0);
@@ -939,7 +639,7 @@ const rcMaterial = new THREE.ShaderMaterial({
         radiance = hit.color;
       }
       // On miss, evaluate sky color (black if not present)
-      else if (cascadeLevel == NUM_CASCADES - 1) {
+      else if (cascadeLevel == numCascades - 1) {
         radiance = getEnvColor(rayDir);
       }
       // Otherwise, merge cascade N+1 -> cascade N radiance
@@ -998,7 +698,6 @@ const rcMaterial = new THREE.ShaderMaterial({
       vec4 packedAlbedo = texture(albedoTexture, uv);
       vec4 packedNormal = texture(normalTexture, uv);
 
-      // bool isEmissive = dot(packedNormal.rg, packedNormal.rg) < 1e-7;
       bool isEmissive = packedAlbedo.a < 0.5;
       vec3 albedo = packedAlbedo.rgb;
       vec3 normal = normalize(mat3(viewMatrixInverse) * octDecode(packedNormal.rg));
@@ -1034,6 +733,7 @@ const rcMaterial = new THREE.ShaderMaterial({
       vec3 V = normalize(viewMatrixInverse[3].xyz - getWorldPosition(uv, currentDepth));
 
       // Gather probe radiance
+      // TODO: screen-space C-1 tracing
       vec3 radiance = vec3(0);
 
       for (int probeIdx = 0; probeIdx < 4; probeIdx++) {
@@ -1052,7 +752,6 @@ const rcMaterial = new THREE.ShaderMaterial({
 
           // Evaluate BRDF in probe direction
           vec3 L = octDecode(dirUV);
-
           probeRadiance += Frostbite_BRDF(V, N, L, albedo, roughness, metalness, F0) * sampleColor;
         }
 
@@ -1080,8 +779,6 @@ rcPass.frustumCulled = false
 const mergedGeometry = mergeGeometries(geometries)
 const bvh = new MeshBVH(mergedGeometry, { maxLeafTris: 1, strategy: SAH })
 rcMaterial.uniforms.bvh.value.updateFrom(bvh)
-rcMaterial.uniforms.normalAttribute.value.updateFrom(mergedGeometry.attributes.normal)
-rcMaterial.uniforms.uvAttribute.value.updateFrom(mergedGeometry.attributes.uv)
 rcMaterial.uniforms.idAttribute.value.updateFrom(mergedGeometry.attributes.id)
 
 const gBufferTarget = new THREE.WebGLRenderTarget(0, 0, { count: 2, type: THREE.HalfFloatType })
@@ -1112,33 +809,32 @@ let hizTexture = null
 let hizFramebuffer = null
 
 onresize = () => {
-  // const dpr = Math.min(2, Math.max(1, devicePixelRatio))
-  const dpr = 1
+  const dpr = Math.min(2, Math.max(1, devicePixelRatio))
 
   renderer.setSize(innerWidth, innerHeight)
   renderer.setPixelRatio(dpr)
-  renderer.getDrawingBufferSize(rcMaterial.uniforms.resolution.value)
+  renderer.getDrawingBufferSize(resolution)
 
   // Use POT for internal resolution for ANGLE/D3Dx
   // https://bugs.chromium.org/p/chromium/issues/detail?id=1383129
   const width = Math.floor(dpr * Math.pow(2, Math.ceil(Math.log2(innerWidth))))
   const height = Math.floor(dpr * Math.pow(2, Math.ceil(Math.log2(innerHeight))))
 
-  rcMaterial.uniforms.resolutionPOT.value.set(width, height)
+  resolutionPOT.set(width, height)
   hizTarget.setSize(width, height)
   gBufferTarget.setSize(width, height)
   camera.aspect = width / height
   camera.updateProjectionMatrix()
 
   NUM_CASCADES = Math.ceil(Math.log(Math.max(width, height), 4))
+  rcMaterial.uniforms.numCascades.value = NUM_CASCADES
+
   for (const cascadeTarget of cascadeTargets) {
     cascadeTarget.texture.format = 'RGB'
     cascadeTarget.texture.type = THREE.FloatType
     cascadeTarget.texture.internalFormat = 'R11F_G11F_B10F'
     cascadeTarget.setSize(width, height)
   }
-  rcMaterial.defines.NUM_CASCADES = '' + NUM_CASCADES
-  rcMaterial.dispose()
 
   // if (hizTexture) gl.deleteTexture(hizTexture)
   // hizTexture = gl.createTexture()
