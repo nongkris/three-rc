@@ -337,13 +337,12 @@ idAttribute.updateFrom(mergedGeometry.attributes.id)
 
 const width = emissives.length
 const height = 1
-const emissiveTextureData = new Float32Array(width * height * 4) // TODO: three should accept Float16Array
+const emissiveTextureData = new Float32Array(width * height * 3) // TODO: three should accept Float16Array
 for (let i = 0; i < width; i++) {
   const emissive = emissives[i]
-  emissiveTextureData[i * 4 + 0] = emissive.r
-  emissiveTextureData[i * 4 + 1] = emissive.g
-  emissiveTextureData[i * 4 + 2] = emissive.b
-  emissiveTextureData[i * 4 + 3] = 0
+  emissiveTextureData[i * 3 + 0] = emissive.r
+  emissiveTextureData[i * 3 + 1] = emissive.g
+  emissiveTextureData[i * 3 + 2] = emissive.b
 }
 
 const emissiveTexture = new THREE.DataTexture(emissiveTextureData, width, height)
