@@ -367,14 +367,13 @@ gBufferTarget.depthTexture = new THREE.DepthTexture(0, 0)
 gBufferTarget.depthTexture.type = THREE.FloatType
 
 const resolution = new THREE.Vector2(0, 0)
-const resolutionPOT = new THREE.Vector2(0, 0)
 
 const rcMaterial = new THREE.ShaderMaterial({
   defines: {
     DEPTH: '' + geometries.length,
   },
   uniforms: {
-    resolutionPOT: { value: resolutionPOT },
+    resolution: { value: resolution },
     intervalLength: { value: BASE_INTERVAL_LENGTH },
     probeSpacing: { value: PROBE_SPACING },
     cascadeLevel: { value: 0 },
@@ -397,7 +396,7 @@ const rcMaterial = new THREE.ShaderMaterial({
   fragmentShader: /* glsl */ `
     #include <bvh>
 
-    uniform vec2 resolutionPOT;
+    uniform vec2 resolution;
     uniform float intervalLength;
     uniform int probeSpacing;
     uniform int cascadeLevel;
@@ -513,7 +512,7 @@ const rcMaterial = new THREE.ShaderMaterial({
       ivec2 pixel = ivec2(gl_FragCoord.xy);
       int tileSize = probeSpacing * (1 << cascadeLevel);
       int raysPerDim = (1 << (cascadeLevel + 2));
-      ivec2 probeGridSize = (ivec2(resolutionPOT) + tileSize - 1) / tileSize;
+      ivec2 probeGridSize = (ivec2(resolution) + tileSize - 1) / tileSize;
 
       // Interval parameters at cascade N
       vec2 probeUV = (vec2(pixel % probeGridSize) + 0.5) / vec2(probeGridSize);
@@ -547,7 +546,7 @@ const rcMaterial = new THREE.ShaderMaterial({
       else {
         // Cascade N+1 parameters
         int upperTileSize = probeSpacing * (1 << (cascadeLevel + 1));
-        ivec2 upperProbeGridSize = (ivec2(resolutionPOT) + upperTileSize - 1) / upperTileSize;
+        ivec2 upperProbeGridSize = (ivec2(resolution) + upperTileSize - 1) / upperTileSize;
 
         // Bilinear2D direction weights
         vec2 dirCoord = rayUV * float(raysPerDim);
@@ -597,7 +596,7 @@ rcPass.frustumCulled = false
 const compositeMaterial = new THREE.ShaderMaterial({
   uniforms: {
     resolution: { value: resolution },
-    resolutionPOT: { value: resolutionPOT },
+    probeSpacing: { value: PROBE_SPACING },
     cascadeTexture: { value: null },
     albedoTexture: { value: gBufferTarget.textures[0] },
     depthTexture: { value: gBufferTarget.depthTexture }, // TODO: use Hi-Z min/max
@@ -614,7 +613,7 @@ const compositeMaterial = new THREE.ShaderMaterial({
   `,
   fragmentShader: /* glsl */ `
     uniform vec2 resolution;
-    uniform vec2 resolutionPOT;
+    uniform int probeSpacing;
     uniform sampler2D cascadeTexture;
     uniform sampler2D albedoTexture;
     uniform sampler2D depthTexture;
@@ -622,6 +621,8 @@ const compositeMaterial = new THREE.ShaderMaterial({
 
     uniform mat4 projectionMatrix;
     uniform mat4 viewMatrixInverse;
+
+    in vec2 vUv;
 
     #include <common>
     #undef F_Schlick
@@ -722,12 +723,8 @@ const compositeMaterial = new THREE.ShaderMaterial({
     }
 
     void main() {
-      // TODO: this is a hack and a lazy one
-      vec2 offset = floor((resolutionPOT - resolution) * 0.5);
-      vec2 uv = ((gl_FragCoord.xy + offset) + 0.5) / resolutionPOT;
-
-      vec4 packedAlbedo = texture(albedoTexture, uv);
-      vec4 packedNormal = texture(normalTexture, uv);
+      vec4 packedAlbedo = texture(albedoTexture, vUv);
+      vec4 packedNormal = texture(normalTexture, vUv);
 
       // bool isEmissive = dot(packedNormal.rg, packedNormal.rg) < 1e-7;
       bool isEmissive = packedAlbedo.a < 0.5;
@@ -742,7 +739,7 @@ const compositeMaterial = new THREE.ShaderMaterial({
         const float BACKGROUND_DEPTH = 1.0;
       #endif
 
-      float currentDepth = textureLod(depthTexture, uv, 0.0).r;
+      float currentDepth = textureLod(depthTexture, vUv, 0.0).r;
       if (currentDepth == BACKGROUND_DEPTH) {
         discard;
         return;
@@ -750,8 +747,9 @@ const compositeMaterial = new THREE.ShaderMaterial({
       currentDepth = linearizeDepth(currentDepth);
 
       // Bilinear samples
-      vec2 probeGridSize = resolutionPOT * 0.25;
-      vec2 probeCoord = uv * probeGridSize - 0.5;
+      int probeTileSize = probeSpacing;
+      vec2 probeGridSize = vec2((ivec2(resolution) + probeTileSize - 1) / probeTileSize);
+      vec2 probeCoord = vUv * probeGridSize - 0.5;
       ivec2 probeBase = ivec2(floor(probeCoord));
       vec4 bilinearWeights;
       getBilinearSamples(probeCoord, bilinearWeights, probeBase);
@@ -762,7 +760,7 @@ const compositeMaterial = new THREE.ShaderMaterial({
       vec3 F0 = mix(vec3(dielectricF0), albedo, metalness);
 
       vec3 N = normal;
-      vec3 V = normalize(viewMatrixInverse[3].xyz - getWorldPosition(uv, currentDepth));
+      vec3 V = normalize(viewMatrixInverse[3].xyz - getWorldPosition(vUv, currentDepth));
 
       // Gather probe radiance
       // TODO: screen-space C-1 tracing
@@ -770,8 +768,6 @@ const compositeMaterial = new THREE.ShaderMaterial({
 
       for (int probeIndex = 0; probeIndex < 4; probeIndex++) {
         ivec2 probeBaseCoord = clamp(ivec2(probeBase) + getBilinearOffset(probeIndex), ivec2(0), ivec2(probeGridSize) - 1);
-
-        const int probeTileSize = 4;
 
         vec3 probeRadiance = vec3(0);
         for (int directionIndex = 0; directionIndex < (probeTileSize * probeTileSize); directionIndex++) {
@@ -812,25 +808,19 @@ onresize = () => {
   renderer.setPixelRatio(dpr)
   renderer.getDrawingBufferSize(resolution)
 
-  // Use POT for internal resolution for ANGLE/D3Dx
-  // https://bugs.chromium.org/p/chromium/issues/detail?id=1383129
-  const width = Math.pow(2, Math.ceil(Math.log2(innerWidth)))
-  const height = Math.pow(2, Math.ceil(Math.log2(innerHeight)))
-
-  resolutionPOT.set(Math.floor(dpr * width), Math.floor(dpr * height))
-  gBufferTarget.setSize(Math.floor(devicePixelRatio * width), Math.floor(devicePixelRatio * height))
-
-  camera.aspect = width / height
+  camera.aspect = resolution.width / resolution.height
   camera.updateProjectionMatrix()
 
-  NUM_CASCADES = Math.ceil(Math.log(Math.max(resolutionPOT.width, resolutionPOT.height), 4))
+  NUM_CASCADES = Math.ceil(Math.log(Math.max(resolution.width, resolution.height), 4))
   rcMaterial.uniforms.numCascades.value = NUM_CASCADES
+
+  gBufferTarget.setSize(resolution.width, resolution.height)
 
   for (const cascadeTarget of cascadeTargets) {
     cascadeTarget.texture.format = 'RGB'
     cascadeTarget.texture.type = THREE.FloatType
     cascadeTarget.texture.internalFormat = 'R11F_G11F_B10F'
-    cascadeTarget.setSize(resolutionPOT.width, resolutionPOT.height)
+    cascadeTarget.setSize(resolution.width, resolution.height)
   }
 }
 onresize()

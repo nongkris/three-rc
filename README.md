@@ -12,7 +12,7 @@ Tracing can be made fixed-cost or scene-independent with a different tracing fun
   <img alt="ScreenSpace Tracing" src="https://github.com/user-attachments/assets/d7a899a4-1a94-4b9c-9645-c7077eaec0b8" width="800">
 </p>
 
-Future work would include a more robust BVH and material lookup to scale to more complex scenes (poor Bistro below does not look up emissive triangles in the correct order). I did not want to spend time on a bespoke BVH implementation in WebGL due to its tight performance constraints and cross-platform bugs. Additionally, a short gather pass in screen-space can be performed for pixel-perfect contact effects without much added performance penalty and would allow aggressive upscaling (e.g., 16x) without much quality loss.
+Future work would include a more robust TLAS and material lookup to scale to more complex scenes (poor Bistro below does not look up emissive triangles in the correct order). I did not want to spend time on a bespoke BVH implementation in WebGL due to its tight performance constraints and cross-platform bugs. Additionally, a short gather pass in screen-space can be performed for pixel-perfect contact effects without much added performance penalty and would allow aggressive upscaling (e.g., 16x) without much quality loss.
 
 <p align="center">
   <img alt="Bistro Preview" src="https://github.com/user-attachments/assets/8a1916c2-34cf-464f-bc19-ce34963f9acb" width="800">
