@@ -1,6 +1,6 @@
 # three-rc
 
-An implementation of "Radiance Cascades: A Novel Approach to Calculating Global Illumination"<sup>[1]</sup> in 3D using screen-space probes and a BVH<sup>[2]</sup>. This algorithm captures any number of offscreen occluders or emitters and results in noise-free diffuse and specular global illumination without any temporal accumulation. Probe storage is fixed-cost and stored in a screen-sized texture. A novel upscaler by Alexander Sannikov<sup>[3]</sup> is used for depth-aware interpolation, which cannot be licensed. I have omitted a license here for this reason.
+An implementation of "Radiance Cascades: A Novel Approach to Calculating Global Illumination"<sup>[1]</sup> in 3D using screen-space probes and a BVH<sup>[2]</sup>. This algorithm captures any number of offscreen occluders or emitters and results in noise-free diffuse and specular global illumination without any temporal accumulation. Probe storage is fixed-cost and stored in a screen-sized texture. A novel upscaler by Alexander Sannikov<sup>[3]</sup> is used for depth-aware interpolation.
 
 <p align="center">
   <img alt="Sponza Preview" src="https://github.com/user-attachments/assets/c3ca3123-0724-4945-8098-ba3845658b49" width="800">
